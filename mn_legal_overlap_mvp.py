@@ -331,6 +331,7 @@ ARTICLE_RE = re.compile(
 )
 CLAUSE_RE = re.compile(r"^(\d+\.\d+\.\d+(?:\.\d+)?)\.\s*(.+)$")
 PARAGRAPH_RE = re.compile(r"^(\d+\.\d+)\.\s*(.+)$")
+SINGLE_NUM_RE = re.compile(r"^(\d+)\.\s*([А-ЯӨҮЁA-Z\"“«(].+)$")
 DEFINITION_RE = re.compile(r"[\"“«]([^\"”»]{2,120})[\"”»]\s+гэж\s+(.+)", re.IGNORECASE)
 LAW_REF_RE = re.compile(
     r"([А-ЯӨҮЁ][А-ЯӨҮЁа-яөүё\s\-]{3,75}\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?)"
@@ -482,11 +483,52 @@ class MongolianLegalParser:
 
             para_match = PARAGRAPH_RE.match(line)
             if para_match:
-                code = para_match.group(1).strip()
+                raw_code = para_match.group(1).strip()
                 body = para_match.group(2).strip()
-                art_from_code = code.split(".")[0]
-                if not current_article_num:
-                    current_article_num = art_from_code
+                # Modern dotted-article laws (e.g. 1.3 дугаар зүйл -> 4.1. subclause)
+                if "." in current_article_num:
+                    code = f"{current_article_num}.{raw_code}"
+                    level = "clause"
+                    para_num = current_paragraph_num
+                    para_txt = current_paragraph_text
+                else:
+                    art_from_code = raw_code.split(".")[0]
+                    if not current_article_num:
+                        current_article_num = art_from_code
+                    code = raw_code
+                    level = "paragraph"
+                    current_paragraph_num = code
+                    current_paragraph_text = body
+                    para_num = code
+                    para_txt = body
+                prov = ParsedProvision(
+                    id=str(uuid.uuid4()),
+                    provision_code=code,
+                    hierarchy_level=level,
+                    chapter_title=current_chapter,
+                    article_number=current_article_num,
+                    article_title=current_article_title,
+                    paragraph_number=para_num,
+                    raw_text=line,
+                    contextual_text=build_context(
+                        current_chapter,
+                        current_article_num,
+                        current_article_title,
+                        para_num,
+                        para_txt,
+                        line,
+                        level,
+                    ),
+                )
+                provisions.append(prov)
+                last_prov = prov
+                continue
+
+            single_match = SINGLE_NUM_RE.match(line)
+            if single_match and current_article_num:
+                sub_num = single_match.group(1).strip()
+                body = single_match.group(2).strip()
+                code = f"{current_article_num}.{sub_num}"
                 current_paragraph_num = code
                 current_paragraph_text = body
                 prov = ParsedProvision(
@@ -494,13 +536,13 @@ class MongolianLegalParser:
                     provision_code=code,
                     hierarchy_level="paragraph",
                     chapter_title=current_chapter,
-                    article_number=current_article_num or art_from_code,
+                    article_number=current_article_num,
                     article_title=current_article_title,
                     paragraph_number=code,
                     raw_text=line,
                     contextual_text=build_context(
                         current_chapter,
-                        current_article_num or art_from_code,
+                        current_article_num,
                         current_article_title,
                         code,
                         body,
@@ -512,12 +554,37 @@ class MongolianLegalParser:
                 last_prov = prov
                 continue
 
-            # Continuation line for previous provision
+            # Continuation line or unnumbered first paragraph right after an article title
             if last_prov is not None:
                 last_prov.raw_text = f"{last_prov.raw_text} {line}".strip()
                 last_prov.contextual_text = f"{last_prov.contextual_text} {line}".strip()
                 if last_prov.hierarchy_level == "paragraph":
                     current_paragraph_text = f"{current_paragraph_text} {line}".strip()
+            elif current_article_num and len(line) >= 20:
+                code = f"{current_article_num}.1"
+                current_paragraph_num = code
+                current_paragraph_text = line
+                prov = ParsedProvision(
+                    id=str(uuid.uuid4()),
+                    provision_code=code,
+                    hierarchy_level="paragraph",
+                    chapter_title=current_chapter,
+                    article_number=current_article_num,
+                    article_title=current_article_title,
+                    paragraph_number=code,
+                    raw_text=line,
+                    contextual_text=build_context(
+                        current_chapter,
+                        current_article_num,
+                        current_article_title,
+                        code,
+                        line,
+                        line,
+                        "paragraph",
+                    ),
+                )
+                provisions.append(prov)
+                last_prov = prov
 
         # Post-pass: extract statutory definitions & KG entities/edges
         for prov in provisions:

@@ -25,10 +25,10 @@ DEFAULT_HEADERS = {
 HEADER_NOISE_PATTERNS = [
     re.compile(r"^\s*МОНГОЛ УЛСЫН ХУУЛЬ\s*$", re.IGNORECASE),
     re.compile(r"^\s*ТӨРИЙН СҮЛД\s*$", re.IGNORECASE),
-    re.compile(r"^\s*Улаанбаатар хот\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(?:Төрийн ордон,\s*)?Улаанбаатар хот\s*$", re.IGNORECASE),
     re.compile(r"^\s*Дугаар\s+[А-ЯӨҮЁA-Z0-9\-/]+\s*$", re.IGNORECASE),
     re.compile(
-        r"^\s*\d{4}\s+оны\s+\d{1,2}\s*(?:дугаар|дүгээр)\s+сарын\s+\d{1,2}-?(?:ны|ний)\s+өдөр\s*$",
+        r"^\s*\d{4}\s+оны\s+\d{1,2}\s*(?:дугаар|дүгээр)?\s*сарын\s+\d{1,2}(?:-?(?:ны|ний))?\s+өдөр\s*$",
         re.IGNORECASE,
     ),
     re.compile(r"^\s*/Шинэчилсэн найруулга/\s*$", re.IGNORECASE),
@@ -43,14 +43,14 @@ SIGNATURE_CUTOFF_PATTERN = re.compile(
 
 # Matches closed `/Энэ хэсгийг .../` and unclosed trailing `/Энэ хэсгийг ... өөрчлөн найруулсан.` lines
 AMENDMENT_LINE_PATTERN = re.compile(
-    r"^\s*/\s*Энэ\s+(?:хэсгийг|хэсэгт|заалтыг|заалтад|зүйлийг|зүйлд|бүлгийг|бүлэгт|"
-    r"хуулийг|хуульд|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]*(?:/.*)?$",
+    r"^\s*/\s*Энэ\s+(?:хэсгийг|хэсэгт|хэсгийн|заалтыг|заалтад|заалтын|зүйлийг|зүйлд|зүйлийн|"
+    r"бүлгийг|бүлэгт|бүлгийн|хуулийг|хуульд|хуулийн|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]*(?:/.*)?$",
     re.IGNORECASE,
 )
 
 INLINE_AMENDMENT_PATTERN = re.compile(
-    r"/\s*Энэ\s+(?:хэсгийг|хэсэгт|заалтыг|заалтад|зүйлийг|зүйлд|бүлгийг|бүлэгт|"
-    r"хуулийг|хуульд|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]{5,350}/?",
+    r"/\s*Энэ\s+(?:хэсгийг|хэсэгт|хэсгийн|заалтыг|заалтад|заалтын|зүйлийг|зүйлд|зүйлийн|"
+    r"бүлгийг|бүлэгт|бүлгийн|хуулийг|хуульд|хуулийн|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]{5,350}/?",
     re.IGNORECASE,
 )
 
@@ -236,15 +236,18 @@ def clean_legalinfo_html(
     """Clean Legalinfo.mn HTML into structured normalized statutory text."""
     soup = BeautifulSoup(html, "lxml")
 
-    container = (
-        soup.select_one(".maincontenter")
-        or soup.select_one(".tab-content")
-        or soup.select_one("article")
-        or soup.body
-        or soup
-    )
+    main_candidates = soup.select(".maincontenter")
+    if main_candidates:
+        container = max(main_candidates, key=lambda el: len(el.get_text(" ", strip=True)))
+    else:
+        container = (
+            soup.select_one(".tab-content")
+            or soup.select_one("article")
+            or soup.body
+            or soup
+        )
 
-    for tag in container.select("script, style, nav, header, footer, button, .print, .nom-header-top"):
+    for tag in container.select("script, style, nav, header, footer, button, .print"):
         tag.decompose()
 
     # Remove standalone "Хэвлэх" anchor/span buttons

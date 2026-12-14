@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html lang="mn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Монгол Улсын Хууль Тогтоомжийн Давхардал Илрүүлэх AI Систем</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --primary-soft: #eff6ff;
+      --high: #dc2626;
+      --high-bg: #fef2f2;
+      --high-border: #fecaca;
+      --medium: #d97706;
+      --medium-bg: #fffbeb;
+      --medium-border: #fde68a;
+      --low: #0284c7;
+      --low-bg: #f0f9ff;
+      --low-border: #bae6fd;
+      --ok: #059669;
+      --ok-bg: #ecfdf5;
+      --diff-draft-bg: #fef08a;
+      --diff-draft-text: #854d0e;
+      --diff-active-bg: #bbf7d0;
+      --diff-active-text: #14532d;
+      --diff-shared-bg: #e0e7ff;
+      --diff-shared-text: #1e3a8a;
+      --radius: 12px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Noto Sans', 'Inter', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+
+    .topbar {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+      color: #fff;
+      padding: 18px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.18);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-badge {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      display: grid;
+      place-items: center;
+      font-size: 22px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 0.82rem;
+      color: #cbd5e1;
+    }
+
+    .status-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      color: #f8fafc;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+    }
+
+    .container {
+      max-width: 1360px;
+      margin: 24px auto;
+      padding: 0 20px 48px;
+    }
+
+    .control-grid {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 20px;
+      margin-bottom: 22px;
+    }
+
+    @media (max-width: 960px) {
+      .control-grid { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 20px;
+    }
+
+    .dropzone {
+      border: 2px dashed #94a3b8;
+      border-radius: 10px;
+      padding: 26px 20px;
+      text-align: center;
+      background: var(--surface-alt);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .dropzone.dragover, .dropzone:hover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .dropzone input[type="file"] {
+      display: none;
+    }
+
+    .dropzone-title {
+      font-weight: 700;
+      font-size: 1rem;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+
+    .dropzone-sub {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .selected-file {
+      margin-top: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: #eff6ff;
+      color: #1e3a8a;
+      font-size: 0.85rem;
+      font-weight: 600;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .settings-row {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .field-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 6px;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--primary);
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-alt);
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 6px;
+    }
+
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: all 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+      flex: 1;
+      justify-content: center;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .btn-secondary {
+      background: #fff;
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover:not(:disabled) { background: var(--surface-alt); }
+    .btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+
+    @media (max-width: 1100px) {
+      .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 640px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .kpi-value {
+      font-size: 1.65rem;
+      font-weight: 700;
+      margin-top: 4px;
+      color: var(--text);
+    }
+
+    .kpi-card.kpi-high .kpi-value { color: var(--high); }
+    .kpi-card.kpi-dup .kpi-value { color: #b91c1c; }
+    .kpi-card.kpi-contra .kpi-value { color: #d97706; }
+
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .filter-btn {
+      padding: 7px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .filter-btn.active {
+      background: #0f172a;
+      color: #fff;
+      border-color: #0f172a;
+    }
+
+    .finding-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--primary);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+
+    .finding-card.sev-HIGH { border-left-color: var(--high); }
+    .finding-card.sev-MEDIUM { border-left-color: var(--medium); }
+    .finding-card.sev-LOW { border-left-color: var(--low); }
+
+    .finding-head {
+      padding: 14px 18px;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .badge-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+
+    .badge-HIGH { background: var(--high-bg); color: var(--high); border: 1px solid var(--high-border); }
+    .badge-MEDIUM { background: var(--medium-bg); color: var(--medium); border: 1px solid var(--medium-border); }
+    .badge-LOW { background: var(--low-bg); color: var(--low); border: 1px solid var(--low-border); }
+    .badge-type { background: #e2e8f0; color: #1e293b; }
+
+    .sim-meter {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .sim-bar {
+      width: 84px;
+      height: 7px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+    }
+
+    .sim-bar > span {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, #2563eb, #dc2626);
+    }
+
+    .diff-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--border);
+    }
+
+    @media (max-width: 840px) {
+      .diff-grid { grid-template-columns: 1fr; }
+    }
+
+    .diff-pane {
+      padding: 16px 18px;
+    }
+
+    .diff-pane:first-child {
+      border-right: 1px solid var(--border);
+      background: #fffdf7;
+    }
+
+    .diff-pane-title {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .diff-text {
+      font-size: 0.92rem;
+      line-height: 1.68;
+      color: #0f172a;
+    }
+
+    .tok-shared {
+      background: var(--diff-shared-bg);
+      color: var(--diff-shared-text);
+      padding: 1px 3px;
+      border-radius: 4px;
+    }
+
+    .tok-draft-only {
+      background: var(--diff-draft-bg);
+      color: var(--diff-draft-text);
+      padding: 1px 3px;
+      border-radius: 4px;
+    }
+
+    .tok-active-only {
+      background: var(--diff-active-bg);
+      color: var(--diff-active-text);
+      padding: 1px 3px;
+      border-radius: 4px;
+    }
+
+    .finding-body {
+      padding: 14px 18px 18px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .reasoning-box {
+      font-size: 0.88rem;
+      color: #334155;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+
+    .revision-box {
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      border-radius: 8px;
+      padding: 12px 14px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .revision-text {
+      font-size: 0.89rem;
+      font-weight: 600;
+      color: #065f46;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid #10b981;
+      background: #fff;
+      color: #047857;
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: #d1fae5; }
+
+    .laws-panel {
+      margin-top: 24px;
+    }
+
+    .laws-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .law-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      background: var(--surface-alt);
+      font-size: 0.84rem;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 46px 20px;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
+      display: none;
+      z-index: 999;
+    }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      display: none;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">⚖️</div>
+      <div>
+        <h1>Монгол Улсын Хууль Тогтоомжийн Давхардал Илрүүлэх AI Систем</h1>
+        <p>Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлд үндэслэсэн автомат шинжилгээ</p>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span class="pill" id="status-pill"><span class="dot"></span> Холболт шалгаж байна...</span>
+      <span class="pill" id="corpus-pill">Индекс: — хууль / — заалт</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="control-grid">
+      <div class="card">
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="file-input" accept=".docx" />
+          <div class="dropzone-title">Хуулийн төслийн .docx файл чирж оруулах эсвэл дарж сонгох</div>
+          <div class="dropzone-sub">Бүлэг → Зүйл → Хэсэг → Заалт бүтцээр задалж, хүчин төгөлдөр хуулиудтай тулгана</div>
+          <div class="selected-file" id="selected-file">
+            <span id="selected-file-name"></span>
+            <span id="selected-file-size"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card settings-row">
+        <div>
+          <div class="field-label">
+            <span>Төстэй байдлын босго (Cosine Threshold)</span>
+            <span id="threshold-val">0.62</span>
+          </div>
+          <input type="range" id="threshold-slider" min="0.40" max="0.95" step="0.02" value="0.62" />
+        </div>
+
+        <label class="toggle-row">
+          <span>OpenRouter AI Хууль зүйн шинжээч ашиглах</span>
+          <input type="checkbox" id="use-llm-toggle" checked />
+        </label>
+
+        <div class="btn-row">
+          <button class="btn btn-primary" id="run-audit-btn" disabled>
+            <span class="spinner" id="audit-spinner"></span>
+            <span id="audit-btn-label">🔍 Төсөл шалгах (Audit)</span>
+          </button>
+          <button class="btn btn-secondary" id="demo-btn">✨ Демо горим</button>
+          <button class="btn btn-secondary" id="download-json-btn" disabled>⬇️ JSON татах</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="kpi-grid" id="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Шалгасан заалт</div>
+        <div class="kpi-value" id="kpi-provs">0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Нийт илэрц</div>
+        <div class="kpi-value" id="kpi-total">0</div>
+      </div>
+      <div class="kpi-card kpi-high">
+        <div class="kpi-label">Өндөр эрсдэл (HIGH)</div>
+        <div class="kpi-value" id="kpi-high">0</div>
+      </div>
+      <div class="kpi-card kpi-dup">
+        <div class="kpi-label">Шууд давхардал</div>
+        <div class="kpi-value" id="kpi-dup">0</div>
+      </div>
+      <div class="kpi-card kpi-contra">
+        <div class="kpi-label">Хэм хэмжээний зөрчил</div>
+        <div class="kpi-value" id="kpi-contra">0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Чиг үүрэг & Нэр томьёо</div>
+        <div class="kpi-value" id="kpi-other">0</div>
+      </div>
+    </section>
+
+    <section class="filter-bar">
+      <div class="filter-pills" id="filter-pills">
+        <button class="filter-btn active" data-filter="ALL">Бүгд</button>
+        <button class="filter-btn" data-filter="HIGH">🔴 Өндөр эрсдэл (HIGH)</button>
+        <button class="filter-btn" data-filter="EXACT_DUPLICATE">Шууд давхардал</button>
+        <button class="filter-btn" data-filter="NORM_CONTRADICTION">Хэм хэмжээний зөрчил</button>
+        <button class="filter-btn" data-filter="TERM_CONFLICT">Нэр томьёоны зөрүү</button>
+        <button class="filter-btn" data-filter="MANDATE_OVERLAP">Чиг үүргийн давхцал</button>
+      </div>
+      <div id="draft-title-label" style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);"></div>
+    </section>
+
+    <section id="results-container">
+      <div class="empty-state">
+        <strong>Шинжилгээ эхлүүлэхэд бэлэн байна.</strong><br />
+        Хуулийн төслийн <code>.docx</code> файл оруулаад <em>Төсөл шалгах</em> товчийг дарна уу эсвэл <em>Демо горим</em>-оор жишээ харна уу.
+      </div>
+    </section>
+
+    <section class="card laws-panel">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <h3 style="margin:0; font-size:1rem;">📚 Системд индекслэгдсэн хүчин төгөлдөр хуулиуд</h3>
+        <span id="laws-count-badge" style="font-size:0.82rem; color:var(--text-muted); font-weight:600;"></span>
+      </div>
+      <div class="laws-list" id="laws-list"></div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const TYPE_LABELS = {
+      EXACT_DUPLICATE: "Шууд давхардал (EXACT_DUPLICATE)",
+      NORM_CONTRADICTION: "Хэм хэмжээний зөрчил (NORM_CONTRADICTION)",
+      TERM_CONFLICT: "Нэр томьёоны зөрүү (TERM_CONFLICT)",
+      MANDATE_OVERLAP: "Чиг үүргийн давхцал (MANDATE_OVERLAP)",
+      NO_OVERLAP: "Давхардалгүй (NO_OVERLAP)"
+    };
+
+    const MN_SUFFIXES = [
+      "уудыг", "үүдийг", "уудын", "үүдийн", "уудад", "үүдэд",
+      "гийн", "ийн", "ын", "ны", "ний", "ийг", "ыг", "тай", "тэй", "той",
+      "аар", "ээр", "оор", "өөр", "аас", "ээс", "оос", "өөс", "нд", "т", "д", "г", "н", "с"
+    ];
+
+    function stemMnWord(word) {
+      const clean = word.toLowerCase().replace(/[^а-яөүёa-z0-9]/g, "");
+      if (clean.length <= 4) return clean;
+      for (const suf of MN_SUFFIXES) {
+        if (clean.endsWith(suf) && clean.length - suf.length >= 3) {
+          return clean.slice(0, clean.length - suf.length);
+        }
+      }
+      return clean;
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderSideBySideDiff(draftText, activeText) {
+      const draftTokens = String(draftText || "").split(/(\s+)/);
+      const activeTokens = String(activeText || "").split(/(\s+)/);
+      const draftStems = new Set(draftTokens.map(stemMnWord).filter((s) => s.length >= 2));
+      const activeStems = new Set(activeTokens.map(stemMnWord).filter((s) => s.length >= 2));
+
+      const leftHtml = draftTokens
+        .map((tok) => {
+          if (/^\s+$/.test(tok)) return tok;
+          const st = stemMnWord(tok);
+          if (st.length >= 2 && activeStems.has(st)) {
+            return `<span class="tok-shared">${escapeHtml(tok)}</span>`;
+          }
+          if (st.length >= 2) {
+            return `<span class="tok-draft-only">${escapeHtml(tok)}</span>`;
+          }
+          return escapeHtml(tok);
+        })
+        .join("");
+
+      const rightHtml = activeTokens
+        .map((tok) => {
+          if (/^\s+$/.test(tok)) return tok;
+          const st = stemMnWord(tok);
+          if (st.length >= 2 && draftStems.has(st)) {
+            return `<span class="tok-shared">${escapeHtml(tok)}</span>`;
+          }
+          if (st.length >= 2) {
+            return `<span class="tok-active-only">${escapeHtml(tok)}</span>`;
+          }
+          return escapeHtml(tok);
+        })
+        .join("");
+
+      return { leftHtml, rightHtml };
+    }
+
+    let selectedFile = null;
+    let currentReport = null;
+    let activeFilter = "ALL";
+
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("file-input");
+    const selectedFileBox = document.getElementById("selected-file");
+    const selectedFileName = document.getElementById("selected-file-name");
+    const selectedFileSize = document.getElementById("selected-file-size");
+    const thresholdSlider = document.getElementById("threshold-slider");
+    const thresholdVal = document.getElementById("threshold-val");
+    const useLlmToggle = document.getElementById("use-llm-toggle");
+    const runAuditBtn = document.getElementById("run-audit-btn");
+    const demoBtn = document.getElementById("demo-btn");
+    const downloadJsonBtn = document.getElementById("download-json-btn");
+    const auditSpinner = document.getElementById("audit-spinner");
+    const auditBtnLabel = document.getElementById("audit-btn-label");
+
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.style.display = "block";
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => { t.style.display = "none"; }, 2600);
+    }
+
+    function handleFileSelection(file) {
+      if (!file) return;
+      selectedFile = file;
+      selectedFileName.textContent = `📄 ${file.name}`;
+      selectedFileSize.textContent = `${(file.size / 1024).toFixed(1)} KB`;
+      selectedFileBox.style.display = "flex";
+      runAuditBtn.disabled = false;
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => handleFileSelection(e.target.files[0]));
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer.files.length > 0) handleFileSelection(e.dataTransfer.files[0]);
+    });
+
+    thresholdSlider.addEventListener("input", () => {
+      thresholdVal.textContent = Number(thresholdSlider.value).toFixed(2);
+    });
+
+    document.getElementById("filter-pills").addEventListener("click", (e) => {
+      const btn = e.target.closest(".filter-btn");
+      if (!btn) return;
+      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      activeFilter = btn.dataset.filter;
+      renderFindings();
+    });
+
+    function renderReport(report) {
+      currentReport = report;
+      downloadJsonBtn.disabled = false;
+      const s = report.summary || {};
+      document.getElementById("kpi-provs").textContent = s.total_draft_provisions ?? 0;
+      document.getElementById("kpi-total").textContent = s.total_findings ?? 0;
+      document.getElementById("kpi-high").textContent = s.high_severity ?? 0;
+      document.getElementById("kpi-dup").textContent = s.exact_duplicate ?? 0;
+      document.getElementById("kpi-contra").textContent = s.norm_contradiction ?? 0;
+      document.getElementById("kpi-other").textContent = (s.mandate_overlap ?? 0) + (s.term_conflict ?? 0);
+      document.getElementById("draft-title-label").textContent = report.draft_title ? `Төсөл: ${report.draft_title}` : "";
+      renderFindings();
+    }
+
+    function renderFindings() {
+      const container = document.getElementById("results-container");
+      if (!currentReport || !currentReport.findings) {
+        return;
+      }
+      const filtered = currentReport.findings.filter((f) => {
+        if (activeFilter === "ALL") return true;
+        if (activeFilter === "HIGH") return f.severity === "HIGH";
+        return f.overlap_type === activeFilter;
+      });
+
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="empty-state">Сонгосон шүүлтүүрээр илэрц олдсонгүй.</div>`;
+        return;
+      }
+
+      container.innerHTML = filtered
+        .map((f, idx) => {
+          const { leftHtml, rightHtml } = renderSideBySideDiff(f.draft_raw_text, f.matched_raw_text);
+          const simPct = Math.round((f.cosine_similarity || 0) * 100);
+          const typeLabel = TYPE_LABELS[f.overlap_type] || f.overlap_type;
+          const revision = f.suggested_draft_revision || "";
+          return `
+            <article class="finding-card sev-${escapeHtml(f.severity)}">
+              <div class="finding-head">
+                <div class="badge-group">
+                  <span class="badge badge-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
+                  <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
+                  <span style="font-size:0.84rem; font-weight:700;">Төслийн заалт ${escapeHtml(f.draft_provision_code)}</span>
+                </div>
+                <div class="sim-meter">
+                  <span>Cosine: ${simPct}%</span>
+                  <div class="sim-bar"><span style="width:${Math.min(100, Math.max(5, simPct))}%"></span></div>
+                  <span>Шинжээч: ${escapeHtml(f.auditor_model || "AI")}</span>
+                </div>
+              </div>
+              <div class="diff-grid">
+                <div class="diff-pane">
+                  <div class="diff-pane-title">
+                    <span>📝 Шинэ хуулийн төсөл (${escapeHtml(f.draft_provision_code)})</span>
+                    <span>${escapeHtml(f.draft_article_title || "")}</span>
+                  </div>
+                  <div class="diff-text">${leftHtml}</div>
+                </div>
+                <div class="diff-pane">
+                  <div class="diff-pane-title">
+                    <span>📜 Хүчин төгөлдөр хууль (${escapeHtml(f.matched_provision_code)})</span>
+                    <span>${escapeHtml(f.matched_act_title || "")}</span>
+                  </div>
+                  <div class="diff-text">${rightHtml}</div>
+                </div>
+              </div>
+              <div class="finding-body">
+                <div class="reasoning-box">
+                  <strong>Зөрчигдөж буй заалт:</strong> ${escapeHtml(f.violated_law_article)}<br />
+                  <strong>Хууль зүйн дүгнэлт (ХТтХ 29–30-р зүйл):</strong> ${escapeHtml(f.legal_reasoning)}
+                </div>
+                <div class="revision-box">
+                  <div>
+                    <div style="font-size:0.74rem; text-transform:uppercase; font-weight:700; color:#047857; margin-bottom:2px;">
+                      Санал болгох шууд ишлэлийн томьёолол
+                    </div>
+                    <div class="revision-text" id="rev-text-${idx}">${escapeHtml(revision)}</div>
+                  </div>
+                  <button class="copy-btn" data-copy-idx="${idx}">📋 Хуулах</button>
+                </div>
+              </div>
+            </article>
+          `;
+        })
+        .join("");
+
+      container.querySelectorAll(".copy-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const textEl = document.getElementById(`rev-text-${btn.dataset.copyIdx}`);
+          const txt = textEl ? textEl.textContent : "";
+          try {
+            await navigator.clipboard.writeText(txt);
+            btn.textContent = "✅ Хуулагдлаа";
+            showToast("Шинэчилсэн найруулга амжилттай хуулагдлаа");
+            setTimeout(() => { btn.textContent = "📋 Хуулах"; }, 1800);
+          } catch {
+            showToast("Хуулахад алдаа гарлаа");
+          }
+        });
+      });
+    }
+
+    runAuditBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      runAuditBtn.disabled = true;
+      auditSpinner.style.display = "inline-block";
+      auditBtnLabel.textContent = "Шалгаж байна...";
+
+      try {
+        const form = new FormData();
+        form.append("file", selectedFile);
+        form.append("threshold", thresholdSlider.value);
+        form.append("use_llm", useLlmToggle.checked ? "true" : "false");
+        form.append("top_k", "2");
+
+        const resp = await fetch("/api/v1/drafts/audit/docx", { method: "POST", body: form });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+          throw new Error(err.detail || "Шалгалтын алдаа");
+        }
+        const data = await resp.json();
+        renderReport(data);
+        showToast(`Шалгалт дууслаа: ${data.summary.total_findings} илэрц`);
+      } catch (err) {
+        showToast(`Алдаа: ${err.message}`);
+      } finally {
+        runAuditBtn.disabled = false;
+        auditSpinner.style.display = "none";
+        auditBtnLabel.textContent = "🔍 Төсөл шалгах (Audit)";
+      }
+    });
+
+    demoBtn.addEventListener("click", async () => {
+      const resp = await fetch("/api/v1/demo");
+      const data = await resp.json();
+      renderReport(data);
+      showToast("Демо тайлан ачааллаа");
+    });
+
+    downloadJsonBtn.addEventListener("click", () => {
+      if (!currentReport) return;
+      const blob = new Blob([JSON.stringify(currentReport, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "audit_report.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast("audit_report.json татагдлаа");
+    });
+
+    async function loadSystemStatus() {
+      try {
+        const [hRes, lRes] = await Promise.all([fetch("/health"), fetch("/api/v1/laws")]);
+        const h = await hRes.json();
+        const l = await lRes.json();
+        document.getElementById("status-pill").innerHTML =
+          `<span class="dot"></span> ${h.backend} • ${h.embedding_model}`;
+        document.getElementById("corpus-pill").textContent =
+          `Индекс: ${h.active_acts} хууль / ${h.active_provisions} заалт / ${h.active_definitions} нэр томьёо`;
+
+        const activeLaws = (l.acts || []).filter((a) => !a.is_draft);
+        document.getElementById("laws-count-badge").textContent = `${activeLaws.length} хүчин төгөлдөр хууль`;
+        document.getElementById("laws-list").innerHTML = activeLaws.length
+          ? activeLaws
+              .map(
+                (a) => `
+                <div class="law-item">
+                  <strong>${escapeHtml(a.title)}</strong><br />
+                  <span style="color:var(--text-muted); font-size:0.78rem;">
+                    ID: ${escapeHtml(a.law_id || "DOCX")} • ${a.provision_count} заалт • ${a.definition_count} нэр томьёо
+                  </span>
+                </div>`
+              )
+              .join("")
+          : `<div style="color:var(--text-muted); font-size:0.85rem;">Одоогоор хүчин төгөлдөр хууль индекслэгдээгүй байна.</div>`;
+      } catch (e) {
+        document.getElementById("status-pill").textContent = "Сервертэй холбогдож чадсангүй";
+      }
+    }
+
+    loadSystemStatus();
+  </script>
+</body>
+</html>
