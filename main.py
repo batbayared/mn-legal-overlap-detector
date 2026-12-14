@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from corpus.extended_parser import ExtendedMongolianLegalParser
 from legalinfo_cleaner import (
     CleanedAct,
     clean_docx_bytes,
@@ -24,9 +25,6 @@ from legalinfo_cleaner import (
 from llm_overlap_auditor import LegislativeOverlapAuditor
 from mn_legal_overlap_mvp import (
     AdaptiveEmbeddingProvider,
-    MongolianLegalParser,
-    PostgresLegalStore,
-    SQLiteLegalStore,
     create_legal_store,
 )
 
@@ -45,8 +43,8 @@ class IngestUrlRequest(BaseModel):
 
 
 class AppState:
-    store: SQLiteLegalStore | PostgresLegalStore
-    parser: MongolianLegalParser
+    store: Any
+    parser: ExtendedMongolianLegalParser
     embedder: AdaptiveEmbeddingProvider
     auditor: LegislativeOverlapAuditor
 
@@ -57,7 +55,7 @@ state = AppState()
 def init_runtime() -> None:
     load_dotenv(BASE_DIR / ".env", override=False)
     state.store = create_legal_store(os.getenv("DATABASE_URL"))
-    state.parser = MongolianLegalParser()
+    state.parser = ExtendedMongolianLegalParser()
     state.embedder = AdaptiveEmbeddingProvider()
     state.auditor = LegislativeOverlapAuditor()
 

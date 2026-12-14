@@ -3,6 +3,14 @@ services:
     image: pgvector/pgvector:pg16
     container_name: mn_legal_pgvector
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=100
     environment:
       POSTGRES_USER: mn_legal
       POSTGRES_PASSWORD: mn_legal_password
@@ -13,6 +21,21 @@ services:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mn_legal -d mn_legal_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mn_legal_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -28,10 +51,15 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       DATABASE_URL: postgresql://mn_legal:mn_legal_password@db:5432/mn_legal_db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
       LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
@@ -40,5 +68,33 @@ services:
     volumes:
       - ./data:/app/data
 
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_LOCAL_EMBEDDINGS: "false"
+    container_name: mn_legal_worker
+    restart: unless-stopped
+    command: ["celery", "-A", "tasks.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://mn_legal:mn_legal_password@db:5432/mn_legal_db
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
+      LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
+    volumes:
+      - ./data:/app/data
+
 volumes:
   pgvector_data:
+  redis_data:

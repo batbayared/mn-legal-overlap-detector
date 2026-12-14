@@ -421,22 +421,13 @@ def test_clean_cross_reference_draft_has_zero_false_positives(tmp_path: Path, mo
     assert res.json()["summary"]["total_findings"] == 0
 
 
-def test_vercel_serverless_copies_seed_db_to_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_create_legal_store_uses_postgres_backend():
+    from db.postgres_store import PostgresLegalStore as ProdPostgresLegalStore
     from mn_legal_overlap_mvp import create_legal_store
 
-    seed_db = tmp_path / "seed.db"
-    seed_store = SQLiteLegalStore(seed_db)
-    seed_store.init_schema()
-    parsed = MongolianLegalParser().parse("1 дүгээр зүйл. Зорилт\n1.1. Хуулийн зорилт.", "Жишиг хууль")
-    vecs = AdaptiveEmbeddingProvider(provider="mock").embed_texts([p.contextual_text for p in parsed.provisions])
-    seed_store.upsert_act(parsed, vecs, law_id="9999", is_draft=False)
-
-    tmp_target = tmp_path / "vercel_tmp" / "mn_legal.db"
-    monkeypatch.setenv("VERCEL", "1")
-    monkeypatch.setenv("VERCEL_SQLITE_PATH", str(tmp_target))
-
-    store = create_legal_store(f"sqlite:///{seed_db}")
-    assert isinstance(store, SQLiteLegalStore)
-    assert store.db_path == tmp_target
-    assert tmp_target.exists()
-    assert store.stats()["active_acts"] == 1
+    dsn = os.getenv("DATABASE_URL", "postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db")
+    if not dsn.startswith("postgresql"):
+        dsn = "postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db"
+    store = create_legal_store(dsn)
+    assert isinstance(store, ProdPostgresLegalStore)
+    assert store.backend_name == "postgresql_pgvector"

@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -695,11 +693,13 @@ class AdaptiveEmbeddingProvider:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
     ) -> None:
-        self.requested_provider = (provider or os.getenv("EMBEDDING_PROVIDER", "auto")).lower()
-        self.api_key = api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")).rstrip("/")
-        self.model = model or os.getenv("EMBEDDING_MODEL", "baai/bge-m3")
-        self.fallback_model = fallback_model or os.getenv("EMBEDDING_FALLBACK_MODEL", "openai/text-embedding-3-small")
+        self.requested_provider = (provider or os.getenv("EMBEDDING_PROVIDER") or "auto").lower()
+        self.api_key = api_key if api_key is not None else (os.getenv("OPENROUTER_API_KEY") or "").strip()
+        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+        self.model: str = model or os.getenv("EMBEDDING_MODEL") or "baai/bge-m3"
+        self.fallback_model: str = (
+            fallback_model or os.getenv("EMBEDDING_FALLBACK_MODEL") or "openai/text-embedding-3-small"
+        )
         self._local_model: Any = None
         self.active_mode, self.active_model = self._resolve_mode()
 
@@ -776,7 +776,7 @@ class AdaptiveEmbeddingProvider:
 
     def _embed_local(self, texts: list[str], batch_size: int = 16) -> np.ndarray:
         if self._local_model is None:
-            from sentence_transformers import SentenceTransformer  # type: ignore
+            from sentence_transformers import SentenceTransformer
 
             model_name = self.active_model
             try:
@@ -1025,7 +1025,7 @@ class SQLiteLegalStore:
 
         active_vecs = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
         norms = np.linalg.norm(active_vecs, axis=1, keepdims=True)
-        active_vecs = active_vecs / np.where(norms == 0.0, 1.0, norms)
+        active_vecs = (active_vecs / np.where(norms == 0.0, 1.0, norms)).astype(np.float32)
 
         active_by_prov_id = {r["id"]: r for r in rows}
         active_defs_by_norm: dict[str, list[sqlite3.Row]] = {}
@@ -1400,38 +1400,24 @@ class PostgresLegalStore:
         return candidates
 
 
-def _resolve_sqlite_target(raw_path: str) -> Path:
-    """Resolve SQLite DB path cleanly and copy bundled seed DB to /tmp on read-only serverless runtimes."""
-    candidate = Path(raw_path)
-    if not candidate.is_absolute():
-        candidate = Path(__file__).resolve().parent / candidate
-
-    is_vercel = os.getenv("VERCEL") == "1"
-    parent_writable = candidate.parent.exists() and os.access(candidate.parent, os.W_OK)
-    if is_vercel or not parent_writable:
-        tmp_db = Path(os.getenv("VERCEL_SQLITE_PATH", "/tmp/mn_legal.db"))
-        if not tmp_db.exists() and candidate.exists():
-            tmp_db.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(candidate, tmp_db)
-        return tmp_db
-    return candidate
-
-
-def create_legal_store(database_url: Optional[str] = None) -> SQLiteLegalStore | PostgresLegalStore:
-    """Connect to PostgreSQL/pgvector when configured and reachable; otherwise use SQLite/NumPy store."""
-    url = (database_url or os.getenv("DATABASE_URL", "sqlite:///data/mn_legal.db")).strip()
+def create_legal_store(database_url: Optional[str] = None) -> Any:
+    """Connect to production PostgreSQL/pgvector via DATABASE_URL; allow explicit sqlite:// only for isolated tests."""
+    url = (
+        database_url
+        or os.getenv("DATABASE_URL")
+        or "postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db"
+    ).strip()
     if url.startswith("postgresql://") or url.startswith("postgres://"):
-        try:
-            pg = PostgresLegalStore(url)
-            pg.init_schema()
-            return pg
-        except Exception:
-            fallback_path = _resolve_sqlite_target(os.getenv("SQLITE_FALLBACK_PATH", "data/mn_legal.db"))
-            store = SQLiteLegalStore(fallback_path)
-            store.init_schema()
-            return store
+        from db.postgres_store import PostgresLegalStore as ProdPostgresLegalStore
 
-    sqlite_raw = url.replace("sqlite:///", "") if url.startswith("sqlite:///") else url
-    store = SQLiteLegalStore(_resolve_sqlite_target(sqlite_raw))
-    store.init_schema()
-    return store
+        pg = ProdPostgresLegalStore(url)
+        pg.init_schema()
+        return pg
+
+    if url.startswith("sqlite:///"):
+        sqlite_path = Path(url.replace("sqlite:///", "", 1))
+        store = SQLiteLegalStore(sqlite_path)
+        store.init_schema()
+        return store
+
+    raise ValueError(f"Unsupported DATABASE_URL scheme: {url}")

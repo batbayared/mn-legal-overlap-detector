@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, cast
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -299,10 +298,10 @@ class LegislativeOverlapAuditor:
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")).rstrip("/")
-        self.model = model or os.getenv("LLM_MODEL", "qwen/qwen-2.5-72b-instruct")
-        self.fallback_model = fallback_model or os.getenv("LLM_FALLBACK_MODEL", "openai/gpt-4o-mini")
+        self.api_key = api_key if api_key is not None else (os.getenv("OPENROUTER_API_KEY") or "").strip()
+        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
+        self.model: str = model or os.getenv("LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
+        self.fallback_model: str = fallback_model or os.getenv("LLM_FALLBACK_MODEL") or "openai/gpt-4o-mini"
         self._client: Optional[AsyncOpenAI] = (
             AsyncOpenAI(api_key=self.api_key, base_url=self.base_url) if self.api_key else None
         )
@@ -349,14 +348,14 @@ class LegislativeOverlapAuditor:
                 if not model_name:
                     continue
                 try:
-                    resp = await self._client.chat.completions.create(
+                    resp = await cast(Any, self._client.chat.completions).create(
                         model=model_name,
                         temperature=0.1,
                         messages=[
                             {"role": "system", "content": SYSTEM_PROMPT},
                             {"role": "user", "content": user_prompt},
                         ],
-                        response_format=self._build_json_schema(),  # type: ignore[arg-type]
+                        response_format=self._build_json_schema(),
                         timeout=45.0,
                     )
                     raw_content = resp.choices[0].message.content or ""

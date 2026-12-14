@@ -13,7 +13,6 @@ import httpx
 from bs4 import BeautifulSoup
 from docx import Document
 
-
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -215,7 +214,7 @@ def fetch_legalinfo_html(
 
     if use_playwright_fallback:
         try:
-            from playwright.sync_api import sync_playwright  # type: ignore
+            from playwright.sync_api import sync_playwright
 
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
