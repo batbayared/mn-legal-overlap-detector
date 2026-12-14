@@ -1,0 +1,44 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: mn_legal_pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mn_legal
+      POSTGRES_PASSWORD: mn_legal_password
+      POSTGRES_DB: mn_legal_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgvector_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mn_legal -d mn_legal_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_LOCAL_EMBEDDINGS: "false"
+    container_name: mn_legal_api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://mn_legal:mn_legal_password@db:5432/mn_legal_db
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
+      LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  pgvector_data:
