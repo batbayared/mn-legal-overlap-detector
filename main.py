@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
+from ai.kg_analyzer import KnowledgeGraphAnalyzer
+from ai.reranker import CandidateReranker
+from ai.zzs_generator import ZZSCompanionGenerator
 from corpus.extended_parser import ExtendedMongolianLegalParser
 from legalinfo_cleaner import (
     CleanedAct,
@@ -27,6 +33,8 @@ from mn_legal_overlap_mvp import (
     AdaptiveEmbeddingProvider,
     create_legal_store,
 )
+from workers.sse_stream import stream_audit_job_events
+from workers.tasks import AuditJobManager, InMemoryJobStore
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -44,9 +52,15 @@ class IngestUrlRequest(BaseModel):
 
 class AppState:
     store: Any
+    job_store: Any
     parser: ExtendedMongolianLegalParser
     embedder: AdaptiveEmbeddingProvider
     auditor: LegislativeOverlapAuditor
+    reranker: CandidateReranker
+    gap_detector: LegalGapDetector
+    kg_analyzer: KnowledgeGraphAnalyzer
+    zzs_generator: ZZSCompanionGenerator
+    job_manager: AuditJobManager
 
 
 state = AppState()
@@ -55,9 +69,22 @@ state = AppState()
 def init_runtime() -> None:
     load_dotenv(BASE_DIR / ".env", override=False)
     state.store = create_legal_store(os.getenv("DATABASE_URL"))
+    state.job_store = state.store if hasattr(state.store, "create_job") else InMemoryJobStore()
     state.parser = ExtendedMongolianLegalParser()
     state.embedder = AdaptiveEmbeddingProvider()
     state.auditor = LegislativeOverlapAuditor()
+    state.reranker = CandidateReranker()
+    state.gap_detector = LegalGapDetector()
+    state.kg_analyzer = KnowledgeGraphAnalyzer()
+    state.zzs_generator = ZZSCompanionGenerator()
+    state.job_manager = AuditJobManager(
+        job_store=state.job_store,
+        legal_store=state.store,
+        parser=state.parser,
+        embedder=state.embedder,
+        auditor=state.auditor,
+        reranker=state.reranker,
+    )
 
 
 @asynccontextmanager
@@ -201,6 +228,7 @@ async def audit_draft_docx(
     threshold: float = Form(0.62),
     top_k: int = Form(2),
     use_llm: bool = Form(True),
+    use_reranker: bool = Form(True),
     keep_tables: bool = Form(False),
     save_findings: bool = Form(True),
 ) -> dict[str, Any]:
@@ -240,7 +268,7 @@ async def audit_draft_docx(
                 True,
             )
 
-        candidates = await asyncio.to_thread(
+        raw_candidates = await asyncio.to_thread(
             state.store.find_candidate_overlaps,
             parsed.provisions,
             draft_embeddings,
@@ -248,6 +276,20 @@ async def audit_draft_docx(
             threshold,
             top_k,
         )
+
+        rerank_stats_dict: dict[str, Any] = {
+            "input_count": len(raw_candidates),
+            "output_count": len(raw_candidates),
+            "reduction_pct": 0.0,
+            "mode": "disabled",
+        }
+        candidates = raw_candidates
+        if use_reranker and raw_candidates:
+            candidates, rerank_stats = await asyncio.to_thread(
+                state.reranker.rerank_and_filter,
+                raw_candidates,
+            )
+            rerank_stats_dict = asdict(rerank_stats)
 
         raw_findings = await state.auditor.audit_candidates(
             candidates,
@@ -264,6 +306,9 @@ async def audit_draft_docx(
             key = (f["draft_provision_code"], f["matched_act_title"], f["matched_provision_code"])
             if key not in seen_keys:
                 seen_keys.add(key)
+                if not f.get("matched_source_url"):
+                    f["matched_source_url"] = resolve_verified_legalinfo_url(f.get("matched_act_title", ""))
+                f.setdefault("disclaimer", PRELIMINARY_DISCLAIMER_MN)
                 deduped.append(f)
 
         severity_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "NONE": 3}
@@ -272,9 +317,16 @@ async def audit_draft_docx(
         if save_findings and draft_act_id and deduped:
             await asyncio.to_thread(state.store.save_findings, draft_act_id, deduped)
 
+        gaps = await asyncio.to_thread(state.gap_detector.analyze, parsed, cleaned.clean_text)
+        active_acts = await asyncio.to_thread(state.store.list_acts)
+        active_graph = [a for a in active_acts if not a.get("is_draft")]
+        kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, deduped)
+        zzs_proposals = await asyncio.to_thread(state.zzs_generator.generate, parsed.title, deduped, gaps)
+
         summary_counts = {
             "total_draft_provisions": len(parsed.provisions),
             "candidate_pairs_evaluated": len(candidates),
+            "raw_candidates_before_rerank": len(raw_candidates),
             "total_findings": len(deduped),
             "high_severity": sum(1 for f in deduped if f["severity"] == "HIGH"),
             "medium_severity": sum(1 for f in deduped if f["severity"] == "MEDIUM"),
@@ -283,6 +335,9 @@ async def audit_draft_docx(
             "mandate_overlap": sum(1 for f in deduped if f["overlap_type"] == "MANDATE_OVERLAP"),
             "norm_contradiction": sum(1 for f in deduped if f["overlap_type"] == "NORM_CONTRADICTION"),
             "term_conflict": sum(1 for f in deduped if f["overlap_type"] == "TERM_CONFLICT"),
+            "gaps_detected": len(gaps),
+            "kg_insights_count": len(kg_insights),
+            "zzs_proposals_count": len(zzs_proposals),
         }
 
         return {
@@ -292,13 +347,78 @@ async def audit_draft_docx(
             "use_llm": use_llm,
             "embedding_mode": state.embedder.active_mode,
             "embedding_model": state.embedder.active_model,
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "rerank_stats": rerank_stats_dict,
             "summary": summary_counts,
             "findings": deduped,
+            "gaps": [asdict(g) for g in gaps],
+            "kg_insights": [asdict(k) for k in kg_insights],
+            "zzs_proposals": [asdict(z) for z in zzs_proposals],
         }
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/jobs/audit")
+async def create_audit_job(
+    file: Optional[UploadFile] = File(None),
+    raw_text: Optional[str] = Form(None),
+    title: Optional[str] = Form(None),
+    threshold: float = Form(0.62),
+    top_k: int = Form(2),
+    use_llm: bool = Form(True),
+    use_celery: bool = Form(False),
+    sector: Optional[str] = Form(None),
+) -> dict[str, Any]:
+    _ensure_ready()
+    if file is None and not (raw_text and raw_text.strip()):
+        raise HTTPException(status_code=422, detail="Either .docx file or raw_text must be provided.")
+
+    payload: dict[str, Any] = {
+        "threshold": threshold,
+        "top_k": top_k,
+        "use_llm": use_llm,
+        "sector": sector,
+        "draft_title": title or (file.filename if file else "Хуулийн төсөл"),
+    }
+    if file is not None:
+        file_bytes = await file.read()
+        payload["docx_b64"] = base64.b64encode(file_bytes).decode("ascii")
+        payload["filename"] = file.filename or "draft_law.docx"
+    else:
+        payload["draft_text"] = raw_text
+
+    if use_celery:
+        job_id = await asyncio.to_thread(state.job_manager.submit_celery, payload)
+    else:
+        job_id = state.job_manager.submit_local_async(payload)
+
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "status_url": f"/api/v1/jobs/{job_id}",
+        "stream_url": f"/api/v1/jobs/{job_id}/stream",
+    }
+
+
+@app.get("/api/v1/jobs/{job_id}")
+async def get_audit_job(job_id: str) -> dict[str, Any]:
+    _ensure_ready()
+    job = await asyncio.to_thread(state.job_store.get_job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return job
+
+
+@app.get("/api/v1/jobs/{job_id}/stream")
+async def stream_audit_job(job_id: str):
+    _ensure_ready()
+    return StreamingResponse(
+        stream_audit_job_events(state.job_store, job_id, poll_interval=0.1),
+        media_type="text/event-stream",
+    )
 
 
 @app.get("/api/v1/demo")

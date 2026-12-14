@@ -379,6 +379,7 @@ class LegislativeOverlapAuditor:
             "draft_raw_text": candidate.draft_raw_text,
             "matched_act_id": candidate.matched_act_id,
             "matched_act_title": candidate.matched_act_title,
+            "matched_source_url": getattr(candidate, "matched_source_url", None) or "",
             "matched_provision_code": candidate.matched_provision_code,
             "matched_article_title": candidate.matched_article_title,
             "matched_raw_text": candidate.matched_raw_text,

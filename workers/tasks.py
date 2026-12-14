@@ -1,0 +1,757 @@
+"""Celery tasks, local async background execution, and job state management."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import numpy as np
+
+from ai.reranker import CandidateReranker
+from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text
+from llm_overlap_auditor import LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result
+from mn_legal_overlap_mvp import (
+    AdaptiveEmbeddingProvider,
+    CandidateOverlap,
+    MongolianLegalParser,
+    ParsedActResult,
+    ParsedDefinition,
+    ParsedProvision,
+    create_legal_store,
+    lexical_jaccard,
+)
+from workers.celery_app import celery_app
+
+
+def format_progress_message(progress: int, total: int, completed: bool = False) -> str:
+    """Format Mongolian progress status line for audit_jobs."""
+    if completed:
+        return f"{total}/{total} заалт шалгагдлаа. Аудит дууслаа."
+    return f"{progress}/{total} заалт шалгагдлаа..."
+
+
+class InMemoryJobStore:
+    """Thread-safe in-memory store supporting both audit_jobs and lightweight legal retrieval."""
+
+    backend_name = "in_memory"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._acts: dict[str, dict[str, Any]] = {}
+        self._provisions: list[dict[str, Any]] = []
+        self._definitions: dict[str, list[dict[str, Any]]] = {}
+        self._findings: list[dict[str, Any]] = []
+
+    def init_schema(self) -> None:
+        return None
+
+    # --- audit_jobs interface (mirrors PostgresLegalStore) ---
+
+    def create_job(
+        self,
+        draft_title: str = "",
+        total: int = 0,
+        user_id: Optional[str] = None,
+        message: str = "Queued",
+        job_id: Optional[str] = None,
+    ) -> str:
+        jid = job_id or str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._jobs[jid] = {
+                "id": jid,
+                "status": "queued",
+                "progress": 0,
+                "total": int(total),
+                "message": message,
+                "draft_title": draft_title,
+                "result_json": None,
+                "error_text": None,
+                "user_id": user_id,
+                "created_at": now,
+                "updated_at": now,
+            }
+        return jid
+
+    def update_job(
+        self,
+        job_id: str,
+        status: Optional[str] = None,
+        progress: Optional[int] = None,
+        total: Optional[int] = None,
+        message: Optional[str] = None,
+        result_json: Optional[dict[str, Any]] = None,
+        error_text: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if status is not None:
+                job["status"] = status
+            if progress is not None:
+                job["progress"] = int(progress)
+            if total is not None:
+                job["total"] = int(total)
+            if message is not None:
+                job["message"] = message
+            if result_json is not None:
+                job["result_json"] = result_json
+            if error_text is not None:
+                job["error_text"] = error_text
+            job["updated_at"] = datetime.now(timezone.utc).isoformat()
+            return dict(job)
+
+    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job is not None else None
+
+    # --- lightweight legal store interface for standalone tests ---
+
+    def upsert_act(
+        self,
+        parsed: ParsedActResult,
+        embeddings: np.ndarray,
+        act_type: str = "Хууль",
+        source_url: str = "",
+        law_id: Optional[str] = None,
+        adopted_date: Optional[str] = None,
+        is_draft: bool = False,
+        sector: Optional[str] = None,
+    ) -> str:
+        act_id = str(uuid.uuid4())
+        with self._lock:
+            if not is_draft:
+                remove_ids = {
+                    aid
+                    for aid, a in self._acts.items()
+                    if not a["is_draft"] and ((law_id and a["law_id"] == law_id) or a["title"] == parsed.title)
+                }
+                if remove_ids:
+                    for aid in remove_ids:
+                        self._acts.pop(aid, None)
+                    self._provisions = [p for p in self._provisions if p["act_id"] not in remove_ids]
+                    for norm, items in list(self._definitions.items()):
+                        kept = [d for d in items if d["act_id"] not in remove_ids]
+                        if kept:
+                            self._definitions[norm] = kept
+                        else:
+                            self._definitions.pop(norm, None)
+
+            self._acts[act_id] = {
+                "id": act_id,
+                "title": parsed.title,
+                "act_type": act_type,
+                "source_url": source_url,
+                "law_id": law_id,
+                "adopted_date": adopted_date,
+                "is_draft": is_draft,
+                "sector": sector,
+            }
+
+            if not is_draft:
+                prov_by_id: dict[str, dict[str, Any]] = {}
+                for i, prov in enumerate(parsed.provisions):
+                    vec = (
+                        np.asarray(embeddings[i], dtype=np.float32)
+                        if i < len(embeddings)
+                        else np.zeros(1024, dtype=np.float32)
+                    )
+                    vec_norm = float(np.linalg.norm(vec))
+                    if vec_norm > 0.0:
+                        vec = (vec / vec_norm).astype(np.float32)
+                    rec = {
+                        "id": prov.id,
+                        "act_id": act_id,
+                        "act_title": parsed.title,
+                        "source_url": source_url,
+                        "sector": sector,
+                        "provision_code": prov.provision_code,
+                        "article_title": prov.article_title,
+                        "raw_text": prov.raw_text,
+                        "contextual_text": prov.contextual_text,
+                        "embedding": vec,
+                    }
+                    self._provisions.append(rec)
+                    prov_by_id[prov.id] = rec
+
+                for d in parsed.definitions:
+                    if d.provision_id in prov_by_id:
+                        self._definitions.setdefault(d.normalized_term, []).append(
+                            {
+                                "act_id": act_id,
+                                "provision_id": d.provision_id,
+                                "term": d.term,
+                                "normalized_term": d.normalized_term,
+                                "prov": prov_by_id[d.provision_id],
+                            }
+                        )
+        return act_id
+
+    def find_candidate_overlaps(
+        self,
+        draft_provisions: list[ParsedProvision],
+        draft_embeddings: np.ndarray,
+        draft_definitions: list[ParsedDefinition],
+        threshold: float = 0.62,
+        top_k: int = 3,
+        sector: Optional[str] = None,
+    ) -> list[CandidateOverlap]:
+        with self._lock:
+            active_provs = [
+                p for p in self._provisions if sector is None or p.get("sector") == sector
+            ]
+            defs_snapshot = {k: list(v) for k, v in self._definitions.items()}
+
+        if not active_provs or not draft_provisions:
+            return []
+
+        active_mat = np.vstack([p["embedding"] for p in active_provs])
+        cos_matrix = draft_embeddings @ active_mat.T
+        draft_def_by_prov = {d.provision_id: d for d in draft_definitions}
+
+        candidates: list[CandidateOverlap] = []
+        seen: set[tuple[str, str]] = set()
+
+        for d_idx, d_prov in enumerate(draft_provisions):
+            sims = cos_matrix[d_idx]
+            d_def = draft_def_by_prov.get(d_prov.id)
+            if d_def and d_def.normalized_term in defs_snapshot:
+                for active_def in defs_snapshot[d_def.normalized_term]:
+                    a_prov = active_def["prov"]
+                    if sector is not None and a_prov.get("sector") != sector:
+                        continue
+                    pair = (d_prov.id, a_prov["id"])
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    cos_val = float(max(0.0, min(1.0, float(np.dot(draft_embeddings[d_idx], a_prov["embedding"])))))
+                    lex_val = lexical_jaccard(d_prov.raw_text, a_prov["raw_text"])
+                    candidates.append(
+                        CandidateOverlap(
+                            draft_provision_id=d_prov.id,
+                            draft_provision_code=d_prov.provision_code,
+                            draft_raw_text=d_prov.raw_text,
+                            draft_contextual_text=d_prov.contextual_text,
+                            draft_article_title=d_prov.article_title,
+                            matched_act_id=a_prov["act_id"],
+                            matched_act_title=a_prov["act_title"],
+                            matched_provision_id=a_prov["id"],
+                            matched_provision_code=a_prov["provision_code"],
+                            matched_raw_text=a_prov["raw_text"],
+                            matched_contextual_text=a_prov["contextual_text"],
+                            matched_article_title=a_prov["article_title"],
+                            cosine_similarity=round(cos_val, 4),
+                            lexical_similarity=lex_val,
+                            combined_score=round(max(cos_val, 0.85), 4),
+                            term_match=d_def.term,
+                        )
+                    )
+
+            ranked = np.argsort(sims)[::-1]
+            added = 0
+            for a_idx in ranked[: max(top_k * 4, 12)]:
+                cos_val = float(max(0.0, min(1.0, sims[a_idx])))
+                a_prov = active_provs[int(a_idx)]
+                lex_val = lexical_jaccard(d_prov.raw_text, a_prov["raw_text"])
+                combined = round(0.82 * cos_val + 0.18 * lex_val, 4)
+                if max(cos_val, combined) < threshold and not (cos_val >= threshold - 0.06 and lex_val >= 0.30):
+                    continue
+                pair = (d_prov.id, a_prov["id"])
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                candidates.append(
+                    CandidateOverlap(
+                        draft_provision_id=d_prov.id,
+                        draft_provision_code=d_prov.provision_code,
+                        draft_raw_text=d_prov.raw_text,
+                        draft_contextual_text=d_prov.contextual_text,
+                        draft_article_title=d_prov.article_title,
+                        matched_act_id=a_prov["act_id"],
+                        matched_act_title=a_prov["act_title"],
+                        matched_provision_id=a_prov["id"],
+                        matched_provision_code=a_prov["provision_code"],
+                        matched_raw_text=a_prov["raw_text"],
+                        matched_contextual_text=a_prov["contextual_text"],
+                        matched_article_title=a_prov["article_title"],
+                        cosine_similarity=round(cos_val, 4),
+                        lexical_similarity=lex_val,
+                        combined_score=round(max(cos_val, combined), 4),
+                        term_match=None,
+                    )
+                )
+                added += 1
+                if added >= top_k:
+                    break
+
+        candidates.sort(key=lambda c: c.combined_score, reverse=True)
+        return candidates
+
+    def save_findings(
+        self,
+        draft_act_id: str,
+        findings: list[dict[str, Any]],
+        job_id: Optional[str] = None,
+    ) -> list[str]:
+        ids: list[str] = []
+        with self._lock:
+            for item in findings:
+                fid = str(item.get("id") or uuid.uuid4())
+                ids.append(fid)
+                self._findings.append({"id": fid, "draft_act_id": draft_act_id, "job_id": job_id, **item})
+        return ids
+
+
+def _save_findings_compat(
+    store: Any,
+    draft_act_id: str,
+    findings: list[dict[str, Any]],
+    job_id: str,
+) -> None:
+    if not hasattr(store, "save_findings"):
+        return
+    sig = inspect.signature(store.save_findings)
+    if "job_id" in sig.parameters:
+        store.save_findings(draft_act_id, findings, job_id=job_id)
+    else:
+        store.save_findings(draft_act_id, findings)
+
+
+def _find_candidates_compat(
+    store: Any,
+    draft_provisions: list[ParsedProvision],
+    draft_embeddings: np.ndarray,
+    draft_definitions: list[ParsedDefinition],
+    threshold: float,
+    top_k: int,
+    sector: Optional[str],
+) -> list[CandidateOverlap]:
+    sig = inspect.signature(store.find_candidate_overlaps)
+    if "sector" in sig.parameters:
+        return store.find_candidate_overlaps(
+            draft_provisions=draft_provisions,
+            draft_embeddings=draft_embeddings,
+            draft_definitions=draft_definitions,
+            threshold=threshold,
+            top_k=top_k,
+            sector=sector,
+        )
+    return store.find_candidate_overlaps(
+        draft_provisions=draft_provisions,
+        draft_embeddings=draft_embeddings,
+        draft_definitions=draft_definitions,
+        threshold=threshold,
+        top_k=top_k,
+    )
+
+
+class AuditJobManager:
+    """Coordinates async draft audit jobs across Celery workers and in-process background tasks."""
+
+    def __init__(
+        self,
+        job_store: Optional[Any] = None,
+        legal_store: Optional[Any] = None,
+        embedder: Optional[AdaptiveEmbeddingProvider] = None,
+        auditor: Optional[LegislativeOverlapAuditor] = None,
+        reranker: Optional[CandidateReranker] = None,
+        parser: Optional[MongolianLegalParser] = None,
+    ) -> None:
+        self.job_store = job_store or InMemoryJobStore()
+        self.legal_store = legal_store or self.job_store
+        self.embedder = embedder or AdaptiveEmbeddingProvider()
+        self.auditor = auditor or LegislativeOverlapAuditor()
+        self.reranker = reranker or CandidateReranker()
+        self.parser = parser or MongolianLegalParser()
+        self._async_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self._threads: dict[str, threading.Thread] = {}
+
+    def create_and_queue(
+        self,
+        payload: dict[str, Any],
+        user_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> str:
+        """Create a persistent or in-memory audit job in 'queued' state."""
+        draft_title = str(payload.get("draft_title") or "Хуулийн төсөл")
+        estimated_total = int(payload.get("total") or 0)
+        jid = self.job_store.create_job(
+            draft_title=draft_title,
+            total=estimated_total,
+            user_id=user_id,
+            message="Хүлээгдэж байна...",
+            job_id=job_id,
+        )
+        # Ensure PostgresLegalStore (which defaults to 'pending') reflects 'queued'
+        self.job_store.update_job(jid, status="queued", message="Хүлээгдэж байна...")
+        return jid
+
+    def submit_celery(self, payload: dict[str, Any], user_id: Optional[str] = None) -> str:
+        """Enqueue a draft audit job onto Celery/Redis."""
+        job_id = self.create_and_queue(payload, user_id=user_id)
+        run_draft_audit_job.delay(job_id, payload)
+        return job_id
+
+    def submit_local_async(
+        self,
+        payload: dict[str, Any],
+        user_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> str:
+        """Execute a draft audit job asynchronously in-process (event loop task or daemon thread)."""
+        jid = self.create_and_queue(payload, user_id=user_id, job_id=job_id)
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self.run_job_async(jid, payload))
+            self._async_tasks[jid] = task
+        except RuntimeError:
+            thread = threading.Thread(
+                target=self._run_job_thread_safe,
+                args=(jid, payload),
+                daemon=True,
+                name=f"audit-job-{jid[:8]}",
+            )
+            self._threads[jid] = thread
+            thread.start()
+        return jid
+
+    def _run_job_thread_safe(self, job_id: str, payload: dict[str, Any]) -> None:
+        try:
+            self.run_job_sync(job_id, payload)
+        except Exception:
+            # Error status is persisted inside run_job_sync; swallow in background thread
+            pass
+
+    async def wait_for_job(self, job_id: str, timeout: float = 30.0) -> Optional[dict[str, Any]]:
+        """Wait for an in-process background job to finish and return its final record."""
+        task = self._async_tasks.get(job_id)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=timeout)
+        thread = self._threads.get(job_id)
+        if thread is not None:
+            await asyncio.to_thread(thread.join, timeout)
+        return self.job_store.get_job(job_id)
+
+    def _parse_draft(self, payload: dict[str, Any]) -> ParsedActResult:
+        draft_title = str(payload.get("draft_title") or "Хуулийн төсөл")
+        docx_b64 = payload.get("docx_b64")
+        if docx_b64:
+            raw_bytes = base64.b64decode(docx_b64)
+            cleaned = clean_docx_bytes(
+                raw_bytes,
+                filename=str(payload.get("filename") or "draft_law.docx"),
+                keep_tables=bool(payload.get("keep_tables", False)),
+                title_override=payload.get("draft_title"),
+                act_type="Хуулийн төсөл",
+            )
+            return self.parser.parse(cleaned.clean_text, cleaned.title)
+
+        draft_text = str(payload.get("draft_text") or "").strip()
+        if not draft_text:
+            raise ValueError("Хуулийн төслийн текст эсвэл DOCX өгөгдөл хоосон байна.")
+        cleaned_text, _ = clean_raw_legal_text(draft_text)
+        return self.parser.parse(cleaned_text or draft_text, draft_title)
+
+    def _audit_candidate_sync(self, candidate: CandidateOverlap, use_llm: bool) -> dict[str, Any]:
+        if not use_llm or self.auditor._client is None:
+            res = sanitize_llm_result(heuristic_audit(candidate), candidate)
+            return {
+                "draft_provision_code": candidate.draft_provision_code,
+                "draft_article_title": candidate.draft_article_title,
+                "draft_raw_text": candidate.draft_raw_text,
+                "matched_act_id": candidate.matched_act_id,
+                "matched_act_title": candidate.matched_act_title,
+                "matched_provision_code": candidate.matched_provision_code,
+                "matched_article_title": candidate.matched_article_title,
+                "matched_raw_text": candidate.matched_raw_text,
+                "cosine_similarity": candidate.cosine_similarity,
+                "lexical_similarity": candidate.lexical_similarity,
+                "combined_score": candidate.combined_score,
+                "term_match": candidate.term_match,
+                "auditor_model": "heuristic",
+                **res.model_dump(),
+            }
+        return asyncio.run(self.auditor.audit_pair(candidate, use_llm=True))
+
+    def _finalize_findings(
+        self,
+        parsed: ParsedActResult,
+        raw_candidates: list[CandidateOverlap],
+        filtered_candidates: list[CandidateOverlap],
+        reduction_pct: float,
+        raw_findings: list[dict[str, Any]],
+        draft_act_id: Optional[str],
+        job_id: str,
+        save_findings: bool,
+    ) -> dict[str, Any]:
+        findings = [f for f in raw_findings if f["overlap_type"] != "NO_OVERLAP"]
+        deduped: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        for f in findings:
+            key = (f["draft_provision_code"], f["matched_act_title"], f["matched_provision_code"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                deduped.append(f)
+
+        severity_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "NONE": 3}
+        deduped.sort(key=lambda x: (severity_order.get(x["severity"], 9), -float(x["combined_score"])))
+
+        if save_findings and draft_act_id and deduped:
+            _save_findings_compat(self.legal_store, draft_act_id, deduped, job_id=job_id)
+
+        summary = {
+            "total_draft_provisions": len(parsed.provisions),
+            "raw_candidates": len(raw_candidates),
+            "reranked_candidates": len(filtered_candidates),
+            "llm_reduction_pct": reduction_pct,
+            "total_findings": len(deduped),
+            "high_severity": sum(1 for f in deduped if f["severity"] == "HIGH"),
+            "medium_severity": sum(1 for f in deduped if f["severity"] == "MEDIUM"),
+            "low_severity": sum(1 for f in deduped if f["severity"] == "LOW"),
+            "exact_duplicate": sum(1 for f in deduped if f["overlap_type"] == "EXACT_DUPLICATE"),
+            "mandate_overlap": sum(1 for f in deduped if f["overlap_type"] == "MANDATE_OVERLAP"),
+            "norm_contradiction": sum(1 for f in deduped if f["overlap_type"] == "NORM_CONTRADICTION"),
+            "term_conflict": sum(1 for f in deduped if f["overlap_type"] == "TERM_CONFLICT"),
+        }
+        return {
+            "job_id": job_id,
+            "draft_title": parsed.title,
+            "summary": summary,
+            "findings": deduped,
+        }
+
+    def run_job_sync(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run a full draft audit job synchronously, updating progress step-by-step."""
+        try:
+            parsed = self._parse_draft(payload)
+            total = len(parsed.provisions)
+            if total == 0:
+                raise ValueError("Хуулийн төслөөс бүтэцлэгдсэн зүйл, заалт олдсонгүй.")
+
+            self.job_store.update_job(
+                job_id,
+                status="running",
+                progress=0,
+                total=total,
+                message=format_progress_message(0, total),
+            )
+
+            draft_embeddings = self.embedder.embed_texts([p.contextual_text for p in parsed.provisions])
+            save_findings = bool(payload.get("save_findings", True))
+            draft_act_id: Optional[str] = None
+            if save_findings and hasattr(self.legal_store, "upsert_act"):
+                draft_act_id = self.legal_store.upsert_act(
+                    parsed=parsed,
+                    embeddings=draft_embeddings,
+                    act_type="Хуулийн төсөл",
+                    is_draft=True,
+                )
+
+            threshold = float(payload.get("threshold", 0.62))
+            top_k = int(payload.get("top_k", 3))
+            sector = payload.get("sector")
+            draft_def_by_prov = {d.provision_id: d for d in parsed.definitions}
+
+            raw_candidates: list[CandidateOverlap] = []
+            for idx, prov in enumerate(parsed.provisions, start=1):
+                prov_defs = [draft_def_by_prov[prov.id]] if prov.id in draft_def_by_prov else []
+                prov_cands = _find_candidates_compat(
+                    self.legal_store,
+                    draft_provisions=[prov],
+                    draft_embeddings=draft_embeddings[idx - 1 : idx],
+                    draft_definitions=prov_defs,
+                    threshold=threshold,
+                    top_k=top_k,
+                    sector=sector,
+                )
+                raw_candidates.extend(prov_cands)
+                self.job_store.update_job(
+                    job_id,
+                    status="running",
+                    progress=idx,
+                    total=total,
+                    message=format_progress_message(idx, total),
+                )
+
+            reranker = (
+                CandidateReranker(mode=payload["reranker_mode"])
+                if payload.get("reranker_mode")
+                else self.reranker
+            )
+            filtered_candidates, rerank_stats = reranker.rerank_and_filter(
+                raw_candidates,
+                max_per_draft=int(payload.get("max_per_draft", 1)),
+                min_rerank_score=float(payload.get("min_rerank_score", 0.45)),
+                max_total=int(payload.get("max_total", 30)),
+            )
+
+            use_llm = bool(payload.get("use_llm", False))
+            raw_findings = [self._audit_candidate_sync(cand, use_llm=use_llm) for cand in filtered_candidates]
+
+            result_json = self._finalize_findings(
+                parsed=parsed,
+                raw_candidates=raw_candidates,
+                filtered_candidates=filtered_candidates,
+                reduction_pct=rerank_stats.reduction_pct,
+                raw_findings=raw_findings,
+                draft_act_id=draft_act_id,
+                job_id=job_id,
+                save_findings=save_findings,
+            )
+            self.job_store.update_job(
+                job_id,
+                status="completed",
+                progress=total,
+                total=total,
+                message=format_progress_message(total, total, completed=True),
+                result_json=result_json,
+            )
+            return result_json
+        except Exception as exc:
+            self.job_store.update_job(
+                job_id,
+                status="failed",
+                error_text=str(exc),
+                message=f"Аудит амжилтгүй боллоо: {exc}",
+            )
+            raise
+
+    async def run_job_async(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run a full draft audit job asynchronously, yielding between provisions for SSE."""
+        try:
+            parsed = await asyncio.to_thread(self._parse_draft, payload)
+            total = len(parsed.provisions)
+            if total == 0:
+                raise ValueError("Хуулийн төслөөс бүтэцлэгдсэн зүйл, заалт олдсонгүй.")
+
+            await asyncio.to_thread(
+                self.job_store.update_job,
+                job_id,
+                status="running",
+                progress=0,
+                total=total,
+                message=format_progress_message(0, total),
+            )
+
+            draft_embeddings = await asyncio.to_thread(
+                self.embedder.embed_texts,
+                [p.contextual_text for p in parsed.provisions],
+            )
+            save_findings = bool(payload.get("save_findings", True))
+            draft_act_id: Optional[str] = None
+            if save_findings and hasattr(self.legal_store, "upsert_act"):
+                draft_act_id = await asyncio.to_thread(
+                    self.legal_store.upsert_act,
+                    parsed=parsed,
+                    embeddings=draft_embeddings,
+                    act_type="Хуулийн төсөл",
+                    is_draft=True,
+                )
+
+            threshold = float(payload.get("threshold", 0.62))
+            top_k = int(payload.get("top_k", 3))
+            sector = payload.get("sector")
+            step_delay_s = float(payload.get("step_delay_s", 0.0))
+            draft_def_by_prov = {d.provision_id: d for d in parsed.definitions}
+
+            raw_candidates: list[CandidateOverlap] = []
+            for idx, prov in enumerate(parsed.provisions, start=1):
+                prov_defs = [draft_def_by_prov[prov.id]] if prov.id in draft_def_by_prov else []
+                prov_cands = await asyncio.to_thread(
+                    _find_candidates_compat,
+                    self.legal_store,
+                    [prov],
+                    draft_embeddings[idx - 1 : idx],
+                    prov_defs,
+                    threshold,
+                    top_k,
+                    sector,
+                )
+                raw_candidates.extend(prov_cands)
+                await asyncio.to_thread(
+                    self.job_store.update_job,
+                    job_id,
+                    status="running",
+                    progress=idx,
+                    total=total,
+                    message=format_progress_message(idx, total),
+                )
+                await asyncio.sleep(step_delay_s)
+
+            reranker = (
+                CandidateReranker(mode=payload["reranker_mode"])
+                if payload.get("reranker_mode")
+                else self.reranker
+            )
+            filtered_candidates, rerank_stats = reranker.rerank_and_filter(
+                raw_candidates,
+                max_per_draft=int(payload.get("max_per_draft", 1)),
+                min_rerank_score=float(payload.get("min_rerank_score", 0.45)),
+                max_total=int(payload.get("max_total", 30)),
+            )
+
+            use_llm = bool(payload.get("use_llm", False))
+            if use_llm and self.auditor._client is not None:
+                raw_findings = await self.auditor.audit_candidates(
+                    filtered_candidates,
+                    use_llm=True,
+                    max_concurrency=int(payload.get("max_concurrency", 5)),
+                )
+            else:
+                raw_findings = [
+                    self._audit_candidate_sync(cand, use_llm=False)
+                    for cand in filtered_candidates
+                ]
+
+            result_json = await asyncio.to_thread(
+                self._finalize_findings,
+                parsed,
+                raw_candidates,
+                filtered_candidates,
+                rerank_stats.reduction_pct,
+                raw_findings,
+                draft_act_id,
+                job_id,
+                save_findings,
+            )
+            await asyncio.to_thread(
+                self.job_store.update_job,
+                job_id,
+                status="completed",
+                progress=total,
+                total=total,
+                message=format_progress_message(total, total, completed=True),
+                result_json=result_json,
+            )
+            return result_json
+        except Exception as exc:
+            await asyncio.to_thread(
+                self.job_store.update_job,
+                job_id,
+                status="failed",
+                error_text=str(exc),
+                message=f"Аудит амжилтгүй боллоо: {exc}",
+            )
+            return {
+                "job_id": job_id,
+                "status": "failed",
+                "error_text": str(exc),
+            }
+
+
+@celery_app.task(name="workers.tasks.run_draft_audit_job", bind=True)
+def run_draft_audit_job(self: Any, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Celery task entrypoint for background draft legislative overlap auditing."""
+    db_url = payload.get("database_url") or os.getenv("DATABASE_URL")
+    store = create_legal_store(db_url)
+    manager = AuditJobManager(job_store=store, legal_store=store)
+    return manager.run_job_sync(job_id=job_id, payload=payload)
