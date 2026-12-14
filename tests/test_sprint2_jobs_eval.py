@@ -337,7 +337,7 @@ def test_golden_dataset_60_cases_and_zero_cost_benchmark(monkeypatch: pytest.Mon
 
     dataset = json.loads(DEFAULT_DATASET_PATH.read_text(encoding="utf-8"))
     cases = dataset["cases"]
-    assert len(cases) == 60
+    assert len(cases) >= 66
     assert {c["expected_overlap_type"] for c in cases} == {
         "EXACT_DUPLICATE",
         "NORM_CONTRADICTION",
@@ -347,7 +347,7 @@ def test_golden_dataset_60_cases_and_zero_cost_benchmark(monkeypatch: pytest.Mon
     }
 
     report = run_benchmark(dataset_path=DEFAULT_DATASET_PATH, reranker_mode="hybrid_lexical")
-    assert report["total_cases"] == 60
+    assert report["total_cases"] == len(cases)
     assert report["overall_f1"] >= 0.85
     assert report["hallucination_rate"] == 0.0
     assert report["llm_call_reduction_pct"] >= 50.0

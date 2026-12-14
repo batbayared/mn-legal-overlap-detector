@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import secrets
 import socket
 import time
 import urllib.parse
@@ -52,6 +53,7 @@ from security.auth import (
     DANSSOAdapter,
     Role,
     _is_auth_required,
+    _normalize_role,
     get_auth_manager,
     get_optional_user,
 )
@@ -776,6 +778,33 @@ async def auth_dan_callback(req: DANCallbackRequest, request: Request) -> dict[s
         user = await state.dan_adapter.aexchange_code_for_user(req.code)
     except Exception as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    if hasattr(state.store, "upsert_user"):
+        existing = await asyncio.to_thread(state.store.get_user_by_username, user.username)
+        if existing is not None:
+            if not existing.get("is_active", True):
+                raise HTTPException(status_code=401, detail="Хэрэглэгчийн эрх идэвхгүй байна.")
+            user.id = str(existing["id"])
+            user.role = _normalize_role(existing.get("role"), default=user.role)
+            user.daily_quota = int(existing.get("daily_quota", user.daily_quota))
+            if existing.get("email") and not user.email:
+                user.email = existing.get("email")
+            user.is_active = True
+        else:
+            if not user.is_active:
+                raise HTTPException(status_code=401, detail="Хэрэглэгчийн эрх идэвхгүй байна.")
+            random_hash = AuthManager.hash_password(secrets.token_urlsafe(32))
+            created = await asyncio.to_thread(
+                state.store.upsert_user,
+                username=user.username,
+                hashed_password=random_hash,
+                role=user.role,
+                email=user.email,
+                daily_quota=user.daily_quota,
+                is_active=True,
+            )
+            user.id = str(created["id"])
+
     token = state.auth_manager.create_access_token(user)
     state.audit_logger.log(
         action="AUTH_DAN_LOGIN",

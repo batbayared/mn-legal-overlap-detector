@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import sys
 import zipfile
 from datetime import timedelta
@@ -342,7 +343,8 @@ def test_validators_accept_valid_docx_and_pdf():
     pdf_bytes = generate_mns5140_pdf(_sample_audit_report())
     assert validate_uploaded_document(pdf_bytes, "report.pdf") == "pdf"
     extracted = extract_pdf_text(pdf_bytes, "report.pdf")
-    assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ" in extracted
+    normalized_extracted = re.sub(r"\s+", " ", extracted)
+    assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ" in normalized_extracted
 
 
 def test_validators_reject_zip_bomb_xxe_bad_magic_and_oversized():
@@ -494,16 +496,17 @@ def test_mns5140_pdf_cyrillic_and_readability():
     reader = PdfReader(io.BytesIO(pdf_bytes))
     assert len(reader.pages) >= 1
     full_text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    normalized = re.sub(r"\s+", " ", full_text)
 
-    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" not in full_text
-    assert "ХУУЛЬ ЗҮЙН ДҮГНЭЛТИЙН ТӨСӨЛ (УРЬДЧИЛСАН AI ШИНЖИЛГЭЭ)" in full_text
-    assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ" in full_text
-    assert "Кирилл тод текст ₮ №" in full_text
-    assert "https://legalinfo.mn/mn/detail?lawId=8665" in full_text
-    assert "урьдчилсан шинжилгээний лавлагаа" in full_text
-    assert "ерөнхий үнэлгээг заавал хийлгэнэ" in full_text
-    assert "MISSING_LIABILITY" in full_text
-    assert "DRAFT_ZZS" in full_text
+    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" not in normalized
+    assert "ХУУЛЬ ЗҮЙН ДҮГНЭЛТИЙН ТӨСӨЛ (УРЬДЧИЛСАН AI ШИНЖИЛГЭЭ)" in normalized
+    assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ" in normalized
+    assert "Кирилл тод текст ₮ №" in normalized
+    assert "https://legalinfo.mn/mn/detail?lawId=8665" in normalized
+    assert "урьдчилсан шинжилгээний лавлагаа" in normalized
+    assert "ерөнхий үнэлгээг заавал хийлгэнэ" in normalized
+    assert "MISSING_LIABILITY" in normalized
+    assert "DRAFT_ZZS" in normalized
 
     # Verify registerFontFamily("MNCyrillic", ...) renders bold Cyrillic <b>...</b> without Helvetica fallback
     bold_buf = io.BytesIO()
@@ -513,7 +516,7 @@ def test_mns5140_pdf_cyrillic_and_readability():
     bold_pdf = bold_buf.getvalue()
     assert bold_pdf.startswith(b"%PDF-")
     bold_text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(bold_pdf)).pages)
-    assert "Кирилл тод текст ₮ №" in bold_text
+    assert "Кирилл тод текст ₮ №" in re.sub(r"\s+", " ", bold_text)
 
 
 def test_redline_docx_comments_and_track_changes():

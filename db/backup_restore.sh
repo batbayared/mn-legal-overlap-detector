@@ -59,14 +59,45 @@ run_pg_dump() {
 
 run_pg_restore() {
   local dump_file="$1"
+  local stderr_log
+  stderr_log="$(mktemp)"
+  local rc=0
+
   if command -v pg_restore >/dev/null 2>&1; then
-    pg_restore --dbname="$DATABASE_URL" --clean --if-exists --no-owner --no-privileges "$dump_file"
+    set +e
+    pg_restore --dbname="$DATABASE_URL" --clean --if-exists --no-owner --no-privileges --no-comments "$dump_file" 2>"$stderr_log"
+    rc=$?
+    set -e
   elif command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "$DOCKER_CONTAINER"; then
-    docker exec -i -e PG_TARGET_URL="$DATABASE_URL" "$DOCKER_CONTAINER" sh -c 'pg_restore --dbname="$PG_TARGET_URL" --clean --if-exists --no-owner --no-privileges' < "$dump_file"
+    set +e
+    docker exec -i -e PG_TARGET_URL="$DATABASE_URL" "$DOCKER_CONTAINER" sh -c 'pg_restore --dbname="$PG_TARGET_URL" --clean --if-exists --no-owner --no-privileges --no-comments' < "$dump_file" 2>"$stderr_log"
+    rc=$?
+    set -e
   else
+    rm -f "$stderr_log"
     echo "ERROR: Neither local pg_restore nor running Docker container '$DOCKER_CONTAINER' is available." >&2
     exit 3
   fi
+
+  if [[ -s "$stderr_log" ]]; then
+    cat "$stderr_log" >&2
+  fi
+
+  if [[ $rc -ne 0 ]]; then
+    # Allow strictly benign extension ownership/comment warnings when no real SQL errors occurred.
+    local non_benign_errors
+    non_benign_errors="$(grep -E 'ERROR:' "$stderr_log" | grep -Ev 'must be owner of extension|COMMENT ON EXTENSION|extension "[^"]+" already exists' || true)"
+    if [[ $rc -eq 1 && -z "$non_benign_errors" ]] && grep -qE 'ERROR:' "$stderr_log"; then
+      echo "Warning: pg_restore completed with non-fatal extension warnings." >&2
+      rm -f "$stderr_log"
+      return 0
+    fi
+    rm -f "$stderr_log"
+    return "$rc"
+  fi
+
+  rm -f "$stderr_log"
+  return 0
 }
 
 [[ $# -ge 2 ]] || usage

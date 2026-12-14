@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 from legalinfo_cleaner import clean_docx_bytes, clean_legalinfo_html, clean_raw_legal_text
 from llm_overlap_auditor import LegalAuditResult, LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result
 from main import app, init_runtime
+from main import state as app_state
 from mn_legal_overlap_mvp import (
     EMBEDDING_DIM,
     POSTGRES_SCHEMA_SQL,
@@ -26,6 +27,7 @@ from mn_legal_overlap_mvp import (
     MongolianLegalParser,
     SQLiteLegalStore,
 )
+from security.auth import AuthUser
 
 
 def _make_docx_bytes(lines: list[str]) -> bytes:
@@ -674,3 +676,66 @@ def test_v2_hardening_auth_isolation_quota_ssrf_and_revocation(tmp_path: Path, m
     b_id = r_create_b.json()["user"]["id"]
     assert client.delete(f"/api/v1/admin/users/{b_id}", headers=admin_hdr).status_code == 200
     assert client.get("/api/v1/laws", headers=hdr_b).status_code == 401
+
+
+def test_dan_callback_auto_provisions_user_in_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'dan_sso.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "false")
+    monkeypatch.setenv("JWT_SECRET_KEY", "dan-sso-jwt-secret-key-at-least-32-bytes")
+    monkeypatch.setenv("DAN_SSO_ENABLED", "true")
+    monkeypatch.setenv("AI_MODE", "cloud")
+    init_runtime()
+
+    client = TestClient(app)
+
+    r_login = client.get("/api/v1/auth/dan/login")
+    assert r_login.status_code == 200
+    oauth_state = r_login.json()["state"]
+
+    async def _fake_exchange(code: str, expected_state=None, received_state=None) -> AuthUser:
+        assert code == "dan-auth-code-99"
+        return AuthUser(
+            id="dan-sub-99",
+            username="dan_lawyer_01",
+            email="lawyer@gov.mn",
+            role="lawyer",
+            daily_quota=42,
+        )
+
+    monkeypatch.setattr(app_state.dan_adapter, "aexchange_code_for_user", _fake_exchange)
+
+    r_cb = client.post(
+        "/api/v1/auth/dan/callback",
+        json={"code": "dan-auth-code-99", "state": oauth_state},
+    )
+    assert r_cb.status_code == 200
+    cb_data = r_cb.json()
+    token = cb_data["access_token"]
+    persisted_user = cb_data["user"]
+    assert persisted_user["username"] == "dan_lawyer_01"
+    assert persisted_user["role"] == "lawyer"
+
+    users = app_state.store.list_users()
+    matched = [u for u in users if u["username"] == "dan_lawyer_01"]
+    assert len(matched) == 1
+    assert matched[0]["id"] == persisted_user["id"]
+    assert matched[0]["daily_quota"] == 42
+    assert matched[0]["is_active"] is True
+
+    hdr = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/v1/laws", headers=hdr).status_code == 200
+
+    assert client.post("/api/v1/auth/logout", headers=hdr).status_code == 200
+    assert client.get("/api/v1/laws", headers=hdr).status_code == 401
+
+    # Deactivated DAN user must be rejected on subsequent callback
+    app_state.store.update_user(user_id=persisted_user["id"], is_active=False)
+    r_login_2 = client.get("/api/v1/auth/dan/login")
+    assert r_login_2.status_code == 200
+    r_cb_2 = client.post(
+        "/api/v1/auth/dan/callback",
+        json={"code": "dan-auth-code-99", "state": r_login_2.json()["state"]},
+    )
+    assert r_cb_2.status_code == 401

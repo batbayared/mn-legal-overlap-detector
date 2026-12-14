@@ -377,21 +377,26 @@ def test_backup_restore_roundtrip(pg_store: PostgresLegalStore, tmp_path: Path):
     dump_file = dumps[0]
     assert (tmp_path / f"{dump_file.name}.sha256").exists()
 
-    # Delete the marker user, then restore and verify it returns
+    # Delete the marker user, close open pooled connections so --clean has no active locks,
+    # then restore and verify the marker user returns.
     with psycopg.connect(TEST_DSN) as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM users WHERE username = %s;", (marker_username,))
         conn.commit()
     assert pg_store.get_user_by_username(marker_username) is None
+    pg_store.close()
 
     restore_res = subprocess.run(
         [str(script_path), "restore", str(dump_file)],
         env=env,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
+    )
+    assert restore_res.returncode == 0, (
+        f"backup_restore.sh restore failed (rc={restore_res.returncode}):\n"
+        f"stdout:\n{restore_res.stdout}\nstderr:\n{restore_res.stderr}"
     )
     assert "Restore completed" in restore_res.stdout
-    pg_store.close()
     assert pg_store.get_user_by_username(marker_username) is not None
 
 
