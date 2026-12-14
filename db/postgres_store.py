@@ -189,6 +189,7 @@ class PostgresLegalStore:
             cfg = Config(str(alembic_ini))
             cfg.set_main_option("sqlalchemy.url", _normalize_sqlalchemy_url(self.dsn))
             cfg.attributes["configure_logger"] = False
+            cfg.attributes["prefer_config_url"] = True
             command.upgrade(cfg, "head")
             return
 

@@ -26,11 +26,13 @@ def _normalize_sqlalchemy_url(url: str) -> str:
 
 
 def get_database_url() -> str:
-    """Resolve DATABASE_URL from environment, falling back to alembic.ini."""
+    """Resolve explicit Alembic URL when requested, else DATABASE_URL, else alembic.ini."""
+    ini_url = config.get_main_option("sqlalchemy.url") or ""
+    if config.attributes.get("prefer_config_url") and ini_url:
+        return _normalize_sqlalchemy_url(ini_url)
     env_url = os.getenv("DATABASE_URL", "").strip()
     if env_url and (env_url.startswith("postgresql") or env_url.startswith("postgres")):
         return _normalize_sqlalchemy_url(env_url)
-    ini_url = config.get_main_option("sqlalchemy.url") or ""
     return _normalize_sqlalchemy_url(ini_url)
 
 

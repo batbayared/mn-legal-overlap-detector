@@ -45,6 +45,7 @@ def _alembic_cfg(dsn: str) -> Config:
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", _normalize_sa_url(dsn))
     cfg.attributes["configure_logger"] = False
+    cfg.attributes["prefer_config_url"] = True
     return cfg
 
 
