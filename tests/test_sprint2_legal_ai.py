@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,15 +20,24 @@ from ai.gap_detector import (
     PRELIMINARY_DISCLAIMER_MN,
     LegalGapDetector,
     LegalGapFinding,
+    is_amendment_bill,
+    resolve_verified_legalinfo_url,
 )
-from ai.kg_analyzer import KGOverlapInsight, KnowledgeGraphAnalyzer
+from ai.kg_analyzer import (
+    MONGOLIAN_STATE_ORGANS,
+    KGOverlapInsight,
+    KnowledgeGraphAnalyzer,
+    LegislativeKGAnalyzer,
+    extract_act_kg_entities_and_edges,
+)
 from ai.zzs_generator import (
     CompanionAmendmentProposal,
     ZZSCompanionGenerator,
     format_companion_bill_prefix,
     format_provision_accusative,
 )
-from mn_legal_overlap_mvp import MongolianLegalParser
+from llm_overlap_auditor import LegislativeOverlapAuditor
+from mn_legal_overlap_mvp import CandidateOverlap, MongolianLegalParser
 
 VERIFIED_URL_RE = re.compile(r"^https://legalinfo\.mn/mn/detail\?lawId=\d+$")
 
@@ -219,8 +231,8 @@ def test_kg_analyzer_detects_mandate_collisions_across_agencies_and_ignores_unre
     collisions = [ins for ins in insights if ins.insight_type == "MANDATE_COLLISION"]
 
     agencies = {c.agency_name for c in collisions}
-    assert "Төрийн захиргааны төв байгууллага" in agencies
-    assert "Засгийн газар" in agencies
+    assert "Байгаль орчин, уур амьсгалын өөрчлөлтийн яам" in agencies
+    assert "Монгол Улсын Засгийн газар" in agencies
     assert "Засаг дарга" in agencies
 
     # Ensure unrelated tax law did not falsely collide with education/permit/environment mandates
@@ -461,3 +473,268 @@ def test_zzs_generator_produces_draft_zzs_and_companion_amendments():
         _assert_mandatory_audit_metadata(prop)
         assert prop.draft_conflict_excerpt.strip() != ""
         assert "6.1" not in prop.target_article_code
+
+
+# ---------------------------------------------------------------------------
+# 4. Workstream 3B Tests: Amendment Bills, Verified URLs, Canonical KG, 2-Tier LLM
+# ---------------------------------------------------------------------------
+
+
+def test_gap_detector_amendment_bill_suppresses_standalone_gaps():
+    parser = MongolianLegalParser()
+    amendment_text = (
+        "1 дүгээр зүйл. Татварын ерөнхий хуулийн 12 дугаар зүйлийн 12.1 дэх хэсгийг дор дурдсанаар өөрчлөн найруулсугай:\n"
+        "12.1. Татвар төлөгч нь Зөрчлийн тухай хуульд зааснаас гадна тайланг цахимаар хүргүүлнэ.\n"
+        "2 дугаар зүйл. Татварын ерөнхий хуульд шинээр зөвшөөрөл олгох заалт нэмсүгэй."
+    )
+    parsed = parser.parse(
+        amendment_text,
+        "Татварын ерөнхий хуульд нэмэлт, өөрчлөлт оруулах тухай хуулийн төсөл",
+    )
+    assert is_amendment_bill(parsed) is True
+
+    gaps = LegalGapDetector().analyze(parsed, full_text=amendment_text)
+    gap_types = {g.gap_type for g in gaps}
+    assert "MISSING_LIABILITY" not in gap_types
+    assert "MISSING_IMPLEMENTING_AGENCY" not in gap_types
+    assert "MISSING_RULEMAKING_AUTHORITY" not in gap_types
+    assert "MISSING_TRANSITIONAL_EFFECTIVE" in gap_types
+    assert "MISSING_COMPANION_AMENDMENT" in gap_types
+
+
+def test_resolve_verified_legalinfo_url_returns_empty_for_unknown_law():
+    assert resolve_verified_legalinfo_url("Огт байхгүй хууль") == ""
+    assert resolve_verified_legalinfo_url("") == ""
+    assert (
+        resolve_verified_legalinfo_url("Байгаль орчныг хамгаалах тухай хууль")
+        == "https://legalinfo.mn/mn/detail?lawId=8935"
+    )
+    assert resolve_verified_legalinfo_url(law_id="998877") == "https://legalinfo.mn/mn/detail?lawId=998877"
+
+
+def test_kg_canonical_organs_preloaded_db_graph_and_no_ministry_false_collision():
+    assert "Монголбанк" in MONGOLIAN_STATE_ORGANS
+    assert "Санхүүгийн зохицуулах хороо" in MONGOLIAN_STATE_ORGANS
+    assert "Сангийн яам" in MONGOLIAN_STATE_ORGANS
+    assert LegislativeKGAnalyzer is KnowledgeGraphAnalyzer
+
+    parser = MongolianLegalParser()
+    draft_text = (
+        "3 дугаар зүйл. Санхүүгийн зохицуулалт\n"
+        "3.1. Төв банк нь төлбөрийн системийн тусгай зөвшөөрөл олгох, хяналт тавих бүрэн эрхийг хэрэгжүүлнэ.\n"
+        "3.2. СЗХ нь үнэт цаас, даатгалын тусгай зөвшөөрөл болон санхүүгийн хяналтыг хэрэгжүүлнэ.\n"
+        "3.3. Сангийн асуудал эрхэлсэн төрийн захиргааны төв байгууллага төсөв, татварын бодлогыг хэрэгжүүлнэ."
+    )
+    draft_parsed = parser.parse(draft_text, "Төлбөрийн инновацын тухай хуулийн төсөл")
+
+    entities, edges = extract_act_kg_entities_and_edges(draft_parsed)
+    organ_names = {e.name for e in entities if e.entity_type == "STATE_ORGAN"}
+    assert "Монголбанк" in organ_names
+    assert "Санхүүгийн зохицуулах хороо" in organ_names
+    assert "Сангийн яам" in organ_names
+    assert "Төрийн захиргааны төв байгууллага" not in organ_names
+    assert len(edges) >= 3
+
+    # Active DB graph pre-loaded via entities/edges ONLY (no raw provisions!)
+    active_acts_db_graph = [
+        {
+            "title": "Төв банк (Монголбанк)-ны тухай хууль",
+            "source_url": "https://legalinfo.mn/mn/detail?lawId=501",
+            "provisions": [],
+            "entities": [
+                {"name": "Төв банк (Монголбанк)-ны тухай хууль", "normalized_name": "төв банк монголбанкны тухай хууль", "entity_type": "LEGISLATIVE_ACT"},
+                {"name": "Монголбанк", "normalized_name": "монголбанк", "entity_type": "STATE_ORGAN"},
+                {"name": "Зөвшөөрөл, мэдэгдлийн тухай хууль", "normalized_name": "зөвшөөрөл мэдэгдлийн тухай хууль", "entity_type": "REFERENCED_LAW"},
+            ],
+            "edges": [
+                {
+                    "source_name": "Төв банк (Монголбанк)-ны тухай хууль",
+                    "target_name": "Монголбанк",
+                    "relation_type": "ASSIGNS_MANDATE_TO",
+                    "domain": "Тусгай зөвшөөрөл, мэдэгдэл",
+                    "provision_code": "19.1",
+                },
+                {
+                    "source_name": "Төв банк (Монголбанк)-ны тухай хууль",
+                    "target_name": "Зөвшөөрөл, мэдэгдлийн тухай хууль",
+                    "relation_type": "REFERENCES",
+                    "provision_code": "19.2",
+                },
+            ],
+        },
+        {
+            "title": "Санхүүгийн зохицуулах хорооны эрх зүйн байдлын тухай хууль",
+            "source_url": "https://legalinfo.mn/mn/detail?lawId=502",
+            "provisions": [],
+            "entities": [
+                {"id": "act-frc", "name": "Санхүүгийн зохицуулах хорооны эрх зүйн байдлын тухай хууль", "normalized_name": "санхүүгийн зохицуулах хорооны эрх зүйн байдлын тухай хууль", "entity_type": "LEGISLATIVE_ACT"},
+                {"id": "org-frc", "name": "Санхүүгийн зохицуулах хороо", "normalized_name": "санхүүгийн зохицуулах хороо", "entity_type": "STATE_ORGAN"},
+            ],
+            "edges": [
+                {
+                    "source_entity_id": "act-frc",
+                    "target_entity_id": "org-frc",
+                    "relation_type": "ASSIGNS_MANDATE_TO",
+                    "domain": "Тусгай зөвшөөрөл, мэдэгдэл",
+                    "provision_code": "6.1",
+                }
+            ],
+        },
+        {
+            "title": "Байгаль орчныг хамгаалах тухай хууль",
+            "source_url": "https://legalinfo.mn/mn/detail?lawId=8935",
+            "provisions": [
+                {
+                    "id": "p-env-min",
+                    "provision_code": "15.1",
+                    "raw_text": "15.1. Байгаль орчны асуудал эрхэлсэн төрийн захиргааны төв байгууллага нь төсөв, санхүүгийн хяналт хэрэгжүүлнэ.",
+                }
+            ],
+        },
+    ]
+
+    insights = LegislativeKGAnalyzer().analyze(draft_parsed, active_acts_db_graph)
+    collisions = [ins for ins in insights if ins.insight_type == "MANDATE_COLLISION"]
+    collided_agencies = {c.agency_name for c in collisions}
+
+    assert "Монголбанк" in collided_agencies
+    assert "Санхүүгийн зохицуулах хороо" in collided_agencies
+    # Сангийн яам and Байгаль орчин, уур амьсгалын өөрчлөлтийн яам must NOT falsely collide
+    assert "Сангийн яам" not in collided_agencies
+    assert "Байгаль орчин, уур амьсгалын өөрчлөлтийн яам" not in collided_agencies
+    for c in collisions:
+        assert "Байгаль орчныг хамгаалах тухай хууль" not in c.involved_laws
+
+
+@pytest.mark.asyncio
+async def test_auditor_detailed_loud_fallback_and_two_tier_routing(caplog: pytest.LogCaptureFixture):
+    cand = CandidateOverlap(
+        draft_provision_id="d1",
+        draft_provision_code="5.1",
+        draft_raw_text="5.1. Төлбөрийн үйлчилгээг тусгай зөвшөөрөлгүйгээр эрхлэхийг зөвшөөрнө.",
+        draft_contextual_text="5.1. Төлбөрийн үйлчилгээг тусгай зөвшөөрөлгүйгээр эрхлэхийг зөвшөөрнө.",
+        draft_article_title="Зөвшөөрөл",
+        matched_act_id="a1",
+        matched_act_title="Зөвшөөрөл, мэдэгдлийн тухай хууль",
+        matched_provision_id="m1",
+        matched_provision_code="5.2",
+        matched_raw_text="5.2. Зөвшөөрөлгүйгээр зөвшөөрөлтэй үйл ажиллагаа эрхлэхийг хориглоно.",
+        matched_contextual_text="5.2. Зөвшөөрөлгүйгээр зөвшөөрөлтэй үйл ажиллагаа эрхлэхийг хориглоно.",
+        matched_article_title="Хориглолт",
+        cosine_similarity=0.88,
+        lexical_similarity=0.62,
+        combined_score=0.88,
+    )
+
+    # 1. Loud fallback when OpenRouter client fails
+    auditor_fail = LegislativeOverlapAuditor(api_key="test-key", ai_mode="cloud")
+    failing_create = AsyncMock(side_effect=RuntimeError("OpenRouter 503 upstream failure"))
+    auditor_fail.client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=failing_create))))
+
+    with caplog.at_level("WARNING"):
+        result, engine, warn = await auditor_fail.audit_pair_detailed(cand, use_llm=True)
+
+    assert engine == "heuristic_fallback"
+    assert warn is not None and "OpenRouter 503" in warn
+    assert result.overlap_type == "NORM_CONTRADICTION"
+    assert auditor_fail.usage_stats["fallback_count"] == 1
+    assert len(auditor_fail.last_warnings) >= 1
+    assert any("OpenRouter 503" in rec.message for rec in caplog.records)
+
+    # 2. 2-tier routing: Tier 1 (fast) detects HIGH -> Tier 2 (strong) refines
+    auditor_2tier = LegislativeOverlapAuditor(
+        api_key="test-key",
+        ai_mode="cloud",
+        fast_model="google/gemini-2.5-flash-lite",
+        model="qwen/qwen-2.5-72b-instruct",
+        use_two_tier=True,
+    )
+    tier_calls: list[str] = []
+
+    async def fake_create(**kwargs):
+        tier_calls.append(kwargs["model"])
+        if kwargs["model"] == "google/gemini-2.5-flash-lite":
+            payload = (
+                '```json\n{"overlap_type": "NORM_CONTRADICTION", "severity": "HIGH", '
+                '"confidence": 0.88, "violated_law_article": "Зөвшөөрөл, мэдэгдлийн тухай хууль, 5.2", '
+                '"legal_reasoning": "Tier-1 дүгнэлт.", "suggested_draft_revision": "5.1. Зөвшөөрлийн тухай хуулиар зохицуулна."}\n```'
+            )
+        else:
+            payload = (
+                '{"overlap_type": "NORM_CONTRADICTION", "severity": "HIGH", '
+                '"confidence": 0.95, "violated_law_article": "Зөвшөөрөл, мэдэгдлийн тухай хууль, 5.2", '
+                '"legal_reasoning": "Tier-2 нарийвчилсан дүгнэлт (ХТтХ 29).", '
+                '"suggested_draft_revision": "5.1. Зөвшөөрөл, мэдэгдлийн тухай хуулийн 5.2-т нийцүүлэн мөрдөнө."}'
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=payload))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+        )
+
+    auditor_2tier.client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))))
+    res2, eng2, warn2 = await auditor_2tier.audit_pair_detailed(cand, use_llm=True)
+
+    assert eng2 == "llm"
+    assert warn2 is None
+    assert tier_calls == ["google/gemini-2.5-flash-lite", "qwen/qwen-2.5-72b-instruct"]
+    assert res2.confidence == 0.95
+    assert auditor_2tier.usage_stats["tier1_calls"] == 1
+    assert auditor_2tier.usage_stats["tier2_calls"] == 1
+    assert auditor_2tier.usage_stats["prompt_tokens"] == 200
+    assert auditor_2tier.usage_stats["completion_tokens"] == 100
+
+
+@pytest.mark.asyncio
+async def test_gap_detector_and_zzs_async_llm_paths():
+    parser = MongolianLegalParser()
+    parsed = parser.parse(
+        "1 дүгээр зүйл. Зорилт\n1.1. Эрх бүхий байгууллага тусгай зөвшөөрөл олгоно.",
+        "Туршилтын шинэ хуулийн төсөл",
+    )
+    auditor = LegislativeOverlapAuditor(api_key="test-key", ai_mode="cloud")
+
+    async def fake_gap_and_zzs_create(**kwargs):
+        user_msg = kwargs["messages"][1]["content"]
+        if "Шалгах цоорхойн жагсаалт" in user_msg:
+            content = '{"gaps": [{"gap_type": "MISSING_LIABILITY", "is_valid": true, "severity": "HIGH", "description": "Шинэчилсэн тайлбар"}]}'
+        else:
+            content = (
+                '{"proposals": [{"index": 0, "provision_reference": "5.1", '
+                '"redraft_proposal": "Төслийн 5.1-ийг Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлэх.", '
+                '"rationale": "ХТтХ 29, 30 дугаар зүйл."}]}'
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(prompt_tokens=50, completion_tokens=25),
+        )
+
+    auditor.client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_gap_and_zzs_create))))
+
+    gap_dicts, gap_warnings = await LegalGapDetector().analyze_with_llm(parsed, auditor=auditor, max_items=5)
+    assert gap_warnings == []
+    assert any(g["description"] == "Шинэчилсэн тайлбар" for g in gap_dicts)
+
+    findings = [
+        {
+            "overlap_type": "NORM_CONTRADICTION",
+            "severity": "HIGH",
+            "draft_provision_code": "5.1",
+            "draft_raw_text": "5.1. Зөвшөөрөлгүй ажиллана.",
+            "matched_act_title": "Зөвшөөрөл, мэдэгдлийн тухай хууль",
+            "matched_provision_code": "5.2",
+            "matched_raw_text": "5.2. Зөвшөөрөлгүй ажиллахыг хориглоно.",
+            "matched_source_url": "https://legalinfo.mn/mn/detail?lawId=16530780109311",
+        }
+    ]
+    bundle, zzs_warnings = await ZZSCompanionGenerator().generate_with_llm(
+        draft_title="Туршилтын шинэ хуулийн төсөл",
+        findings=findings,
+        gap_findings=gap_dicts,
+        kg_insights=[],
+        auditor=auditor,
+        max_proposals=6,
+    )
+    assert zzs_warnings == []
+    assert bundle["engine"] == "llm"
+    assert len(bundle["proposals"]) >= 1
+    assert "Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлэх" in bundle["proposals"][0]["redraft_proposal"]

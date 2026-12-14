@@ -261,6 +261,7 @@ async def test_live_openrouter_embedding_and_auditor_if_key_present():
 def test_fastapi_end_to_end_with_mock_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'api_test.db'}")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
     init_runtime()
 
     client = TestClient(app)
@@ -391,6 +392,7 @@ def test_draft_title_skips_generic_header_and_guard_prevents_hallucination():
 def test_clean_cross_reference_draft_has_zero_false_positives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'clean_ref.db'}")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
     init_runtime()
 
     client = TestClient(app)
@@ -514,16 +516,26 @@ def test_sprint3_fastapi_auth_exports_review_history_and_cors(tmp_path: Path, mo
     assert r_rev.status_code == 200
     assert r_rev.json()["finding"]["review_status"] == "confirmed"
 
-    r_docx = client.post("/api/v1/exports/mns5140/docx", json=rep1)
+    assert client.post("/api/v1/exports/mns5140/docx", json=rep1).status_code == 401
+    assert client.post("/api/v1/exports/mns5140/pdf", json=rep1).status_code == 401
+    assert client.get("/api/v1/laws").status_code == 401
+    assert client.get("/api/v1/audits/history").status_code == 401
+
+    r_laws = client.get("/api/v1/laws", headers=admin_hdr)
+    assert r_laws.status_code == 200
+    assert all(not a.get("is_draft") for a in r_laws.json()["acts"])
+
+    r_docx = client.post("/api/v1/exports/mns5140/docx", headers=admin_hdr, json=rep1)
     assert r_docx.status_code == 200
     assert r_docx.content[:2] == b"PK"
 
-    r_pdf = client.post("/api/v1/exports/mns5140/pdf", json=rep1)
+    r_pdf = client.post("/api/v1/exports/mns5140/pdf", headers=admin_hdr, json=rep1)
     assert r_pdf.status_code == 200
     assert r_pdf.content.startswith(b"%PDF-")
 
     r_red = client.post(
         "/api/v1/exports/redline/docx",
+        headers=admin_hdr,
         files={"file": ("v1.docx", draft_v1, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
         data={"findings_json": json.dumps(rep1["findings"])},
     )
@@ -543,7 +555,7 @@ def test_sprint3_fastapi_auth_exports_review_history_and_cors(tmp_path: Path, mo
     assert r_v2.status_code == 200
     rep2 = r_v2.json()
 
-    r_cmp = client.get(f"/api/v1/audits/compare?v1_id={rep1['audit_id']}&v2_id={rep2['audit_id']}")
+    r_cmp = client.get(f"/api/v1/audits/compare?v1_id={rep1['audit_id']}&v2_id={rep2['audit_id']}", headers=admin_hdr)
     assert r_cmp.status_code == 200
     assert r_cmp.json()["resolved_count"] >= 1
 
@@ -573,3 +585,92 @@ def test_sprint4_onprem_mode_blocks_openrouter_in_runtime(tmp_path: Path, monkey
     monkeypatch.setenv("ONPREM_LLM_BASE_URL", "https://openrouter.ai/api/v1")
     with pytest.raises(ZeroEgressViolationError):
         init_runtime()
+
+
+def test_v2_hardening_auth_isolation_quota_ssrf_and_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'hardening.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "true")
+    monkeypatch.setenv("DEV_SEED_PASSWORD", "hardening-pass-123")
+    monkeypatch.setenv("JWT_SECRET_KEY", "hardening-jwt-secret-key-at-least-32-bytes")
+    monkeypatch.setenv("DAN_SSO_ENABLED", "false")
+    monkeypatch.setenv("AI_MODE", "cloud")
+    init_runtime()
+
+    client = TestClient(app)
+
+    # Admin creates two independent lawyers, one with daily_quota=1
+    admin_tok = client.post(
+        "/api/v1/auth/login",
+        json={"username": "admin", "password": "hardening-pass-123"},
+    ).json()["access_token"]
+    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+    r_create_a = client.post(
+        "/api/v1/admin/users",
+        headers=admin_hdr,
+        json={"username": "lawyer_a", "password": "LawyerAPass!99", "role": "lawyer", "daily_quota": 1},
+    )
+    assert r_create_a.status_code == 200
+    assert "hashed_password" not in r_create_a.json()["user"]
+
+    r_create_b = client.post(
+        "/api/v1/admin/users",
+        headers=admin_hdr,
+        json={"username": "lawyer_b", "password": "LawyerBPass!99", "role": "lawyer", "daily_quota": 10},
+    )
+    assert r_create_b.status_code == 200
+
+    tok_a = client.post(
+        "/api/v1/auth/login",
+        json={"username": "lawyer_a", "password": "LawyerAPass!99"},
+    ).json()["access_token"]
+    tok_b = client.post(
+        "/api/v1/auth/login",
+        json={"username": "lawyer_b", "password": "LawyerBPass!99"},
+    ).json()["access_token"]
+    hdr_a = {"Authorization": f"Bearer {tok_a}"}
+    hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+    # User A runs an audit -> succeeds; 2nd audit hits daily_quota=1 (429)
+    r_aud_a = client.post(
+        "/api/v1/drafts/audit/text",
+        headers=hdr_a,
+        json={"title": "Нууц төсөл А", "raw_text": "1 дүгээр зүйл. Зорилт\n1.1. Хуулийн зорилт.", "use_llm": False},
+    )
+    assert r_aud_a.status_code == 200
+    audit_id_a = r_aud_a.json()["audit_id"]
+
+    r_quota = client.post(
+        "/api/v1/drafts/audit/text",
+        headers=hdr_a,
+        json={"title": "Нууц төсөл А2", "raw_text": "1 дүгээр зүйл. Зорилт\n1.1. Хоёр дахь оролдлого.", "use_llm": False},
+    )
+    assert r_quota.status_code == 429
+
+    # User B cannot read/delete User A's audit run (403 per-user isolation)
+    assert client.get(f"/api/v1/audits/compare?v1_id={audit_id_a}&v2_id={audit_id_a}", headers=hdr_b).status_code == 403
+    assert client.delete(f"/api/v1/audits/{audit_id_a}", headers=hdr_b).status_code == 403
+    # User A CAN delete their own audit
+    assert client.delete(f"/api/v1/audits/{audit_id_a}", headers=hdr_a).status_code == 200
+
+    # SSRF allowlist rejects metadata IP & non-legalinfo domains
+    r_ssrf = client.post(
+        "/api/v1/laws/ingest/url",
+        headers=hdr_a,
+        json={"url": "http://169.254.169.254/latest/meta-data/"},
+    )
+    assert r_ssrf.status_code == 400
+
+    # DAN callback disabled by default & rejects payload without valid state
+    assert client.post("/api/v1/auth/dan/callback", json={"code": "x", "state": "y"}).status_code == 503
+
+    # Logout revokes JWT token immediately
+    assert client.post("/api/v1/auth/logout", headers=hdr_a).status_code == 200
+    assert client.get("/api/v1/laws", headers=hdr_a).status_code == 401
+
+    # Admin can deactivate User B and immediately block their token
+    b_id = r_create_b.json()["user"]["id"]
+    assert client.delete(f"/api/v1/admin/users/{b_id}", headers=admin_hdr).status_code == 200
+    assert client.get("/api/v1/laws", headers=hdr_b).status_code == 401

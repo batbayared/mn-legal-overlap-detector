@@ -24,14 +24,316 @@ from mn_legal_overlap_mvp import (
     normalize_term,
 )
 
-# Executive / implementing agencies eligible for Mandate Collision detection
-IMPLEMENTING_AGENCY_NAMES = {
+# Canonical Mongolian State Organ Registry mapping canonical names to recognition aliases/prefixes.
+# Specific sectoral ministries and independent regulators are ordered before generic organs so
+# portfolio-qualified phrases resolve to the exact ministry rather than colliding generically.
+MONGOLIAN_STATE_ORGANS: dict[str, tuple[str, ...]] = {
+    # Legislative / Executive Apex
+    "Монгол Улсын Их Хурал": (
+        "монгол улсын их хурал",
+        "улсын их хурал",
+        "уих",
+    ),
+    "Монгол Улсын Засгийн газар": (
+        "монгол улсын засгийн газар",
+        "засгийн газар",
+    ),
+    "Монгол Улсын Ерөнхийлөгч": (
+        "монгол улсын ерөнхийлөгч",
+        "ерөнхийлөгч",
+    ),
+    # Key Independent Regulators & Agencies
+    "Монголбанк": (
+        "монголбанк",
+        "төв банк",
+    ),
+    "Санхүүгийн зохицуулах хороо": (
+        "санхүүгийн зохицуулах хороо",
+        "сзх",
+    ),
+    "Татварын ерөнхий газар": (
+        "татварын ерөнхий газар",
+        "татварын алба",
+        "татварын асуудал эрхэлсэн төрийн захиргааны байгууллага",
+    ),
+    "Гаалийн ерөнхий газар": (
+        "гаалийн ерөнхий газар",
+        "гаалийн байгууллага",
+        "гаалийн асуудал эрхэлсэн төрийн захиргааны байгууллага",
+    ),
+    "Нийгмийн даатгалын ерөнхий газар": (
+        "нийгмийн даатгалын ерөнхий газар",
+        "нийгмийн даатгалын байгууллага",
+    ),
+    "Шударга өрсөлдөөн, хэрэглэгчийн төлөө газар": (
+        "шударга өрсөлдөөн, хэрэглэгчийн төлөө газар",
+        "өрсөлдөөний асуудал эрхэлсэн",
+    ),
+    "Авлигатай тэмцэх газар": (
+        "авлигатай тэмцэх газар",
+    ),
+    "Харилцаа холбооны зохицуулах хороо": (
+        "харилцаа холбооны зохицуулах хороо",
+    ),
+    "Хүний эрхийн Үндэсний Комисс": (
+        "хүний эрхийн үндэсний комисс",
+    ),
+    "Цагдаагийн ерөнхий газар": (
+        "цагдаагийн ерөнхий газар",
+        "цагдаагийн байгууллага",
+    ),
+    "Улсын ерөнхий прокурорын газар": (
+        "улсын ерөнхий прокурорын газар",
+        "прокурорын байгууллага",
+        "прокурор",
+    ),
+    "Шүүхийн ерөнхий зөвлөл": (
+        "шүүхийн ерөнхий зөвлөл",
+    ),
+    "Оюуны өмчийн газар": (
+        "оюуны өмчийн газар",
+        "оюуны өмчийн байгууллага",
+        "оюуны өмчийн асуудал эрхэлсэн төрийн захиргааны байгууллага",
+    ),
+    "Улсын бүртгэлийн ерөнхий газар": (
+        "улсын бүртгэлийн ерөнхий газар",
+        "улсын бүртгэлийн байгууллага",
+        "улсын бүртгэлийн асуудал эрхэлсэн төрийн захиргааны байгууллага",
+    ),
+    # Sectoral Ministries
+    "Сангийн яам": (
+        "сангийн яам",
+        "сангийн сайд",
+        "сангийн асуудал эрхэлсэн",
+        "төсвийн асуудал эрхэлсэн",
+        "төсөв, санхүүгийн асуудал эрхэлсэн",
+    ),
+    "Хууль зүй, дотоод хэргийн яам": (
+        "хууль зүй, дотоод хэргийн яам",
+        "хууль зүйн асуудал эрхэлсэн",
+        "дотоод хэргийн асуудал эрхэлсэн",
+    ),
+    "Байгаль орчин, уур амьсгалын өөрчлөлтийн яам": (
+        "байгаль орчин, уур амьсгалын өөрчлөлтийн яам",
+        "байгаль орчин, аялал жуулчлалын яам",
+        "байгаль орчны яам",
+        "байгаль орчны асуудал эрхэлсэн",
+        "уур амьсгалын өөрчлөлтийн асуудал эрхэлсэн",
+    ),
+    "Эдийн засаг, хөгжлийн яам": (
+        "эдийн засаг, хөгжлийн яам",
+        "эдийн засгийн хөгжлийн асуудал эрхэлсэн",
+        "хөгжлийн бодлого, төлөвлөлтийн асуудал эрхэлсэн",
+    ),
+    "Эрүүл мэндийн яам": (
+        "эрүүл мэндийн яам",
+        "эрүүл мэндийн асуудал эрхэлсэн",
+    ),
+    "Хөдөлмөр, нийгмийн хамгааллын яам": (
+        "хөдөлмөр, нийгмийн хамгааллын яам",
+        "гэр бүл, хөдөлмөр, нийгмийн хамгааллын яам",
+        "хөдөлмөрийн асуудал эрхэлсэн",
+        "нийгмийн хамгааллын асуудал эрхэлсэн",
+    ),
+    "Боловсролын яам": (
+        "боловсролын яам",
+        "боловсрол, шинжлэх ухааны яам",
+        "боловсролын асуудал эрхэлсэн",
+    ),
+    "Уул уурхай, хүнд үйлдвэрийн яам": (
+        "уул уурхай, хүнд үйлдвэрийн яам",
+        "аж үйлдвэр, эрдэс баялгийн яам",
+        "уул уурхайн асуудал эрхэлсэн",
+        "эрдэс баялгийн асуудал эрхэлсэн",
+        "аж үйлдвэрийн асуудал эрхэлсэн",
+    ),
+    "Эрчим хүчний яам": (
+        "эрчим хүчний яам",
+        "эрчим хүчний асуудал эрхэлсэн",
+    ),
+    "Зам, тээврийн яам": (
+        "зам, тээврийн яам",
+        "зам, тээврийн хөгжлийн яам",
+        "зам, тээврийн асуудал эрхэлсэн",
+        "авто замын асуудал эрхэлсэн",
+    ),
+    "Цахим хөгжил, инновац, харилцаа холбооны яам": (
+        "цахим хөгжил, инновац, харилцаа холбооны яам",
+        "цахим хөгжил, харилцаа холбооны яам",
+        "цахим хөгжлийн асуудал эрхэлсэн",
+        "харилцаа холбооны асуудал эрхэлсэн",
+        "инновацын асуудал эрхэлсэн",
+    ),
+    "Хүнс, хөдөө аж ахуй, хөнгөн үйлдвэрийн яам": (
+        "хүнс, хөдөө аж ахуй, хөнгөн үйлдвэрийн яам",
+        "хүнс, хөдөө аж ахуйн асуудал эрхэлсэн",
+        "хөдөө аж ахуйн асуудал эрхэлсэн",
+        "хөнгөн үйлдвэрийн асуудал эрхэлсэн",
+    ),
+    "Батлан хамгаалах яам": (
+        "батлан хамгаалах яам",
+        "батлан хамгаалахын асуудал эрхэлсэн",
+        "батлан хамгаалах асуудал эрхэлсэн",
+    ),
+    "Гадаад харилцааны яам": (
+        "гадаад харилцааны яам",
+        "гадаад харилцааны асуудал эрхэлсэн",
+    ),
+    # Local / Generic fallback organs (applied only when no portfolio prefix matches)
+    "Төрийн захиргааны төв байгууллага": (
+        "төрийн захиргааны төв байгууллага",
+    ),
+    "Төрийн захиргааны байгууллага": (
+        "төрийн захиргааны байгууллага",
+    ),
+    "Засаг дарга": (
+        "засаг дарга",
+    ),
+    "Иргэдийн Төлөөлөгчдийн Хурал": (
+        "иргэдийн төлөөлөгчдийн хурал",
+    ),
+}
+
+_GENERIC_ORGAN_NAMES = {
     "төрийн захиргааны төв байгууллага",
     "төрийн захиргааны байгууллага",
-    "засгийн газар",
-    "засаг дарга",
-    "иргэдийн төлөөлөгчдийн хурал",
 }
+_NON_IMPLEMENTING_APEX = {
+    "монгол улсын их хурал",
+    "монгол улсын ерөнхийлөгч",
+}
+
+# Executive / implementing agencies eligible for Mandate Collision detection
+IMPLEMENTING_AGENCY_NAMES = {
+    normalize_term(name)
+    for name in MONGOLIAN_STATE_ORGANS
+    if normalize_term(name) not in _NON_IMPLEMENTING_APEX
+}
+IMPLEMENTING_AGENCY_NAMES.update(
+    {
+        "төрийн захиргааны төв байгууллага",
+        "төрийн захиргааны байгууллага",
+        "засгийн газар",
+        "засаг дарга",
+        "иргэдийн төлөөлөгчдийн хурал",
+    }
+)
+
+_SPECIFIC_ORGAN_ORDER: list[str] = [
+    name
+    for name in MONGOLIAN_STATE_ORGANS
+    if normalize_term(name) not in _GENERIC_ORGAN_NAMES
+]
+_SECTORAL_MINISTRY_NAMES: set[str] = {
+    "Сангийн яам",
+    "Хууль зүй, дотоод хэргийн яам",
+    "Байгаль орчин, уур амьсгалын өөрчлөлтийн яам",
+    "Эдийн засаг, хөгжлийн яам",
+    "Эрүүл мэндийн яам",
+    "Хөдөлмөр, нийгмийн хамгааллын яам",
+    "Боловсролын яам",
+    "Уул уурхай, хүнд үйлдвэрийн яам",
+    "Эрчим хүчний яам",
+    "Зам, тээврийн яам",
+    "Цахим хөгжил, инновац, харилцаа холбооны яам",
+    "Хүнс, хөдөө аж ахуй, хөнгөн үйлдвэрийн яам",
+    "Батлан хамгаалах яам",
+    "Гадаад харилцааны яам",
+}
+
+_SHORT_ALIAS_PATTERNS: dict[str, re.Pattern[str]] = {
+    alias: re.compile(rf"(?<![А-ЯӨҮЁа-яөүё]){re.escape(alias)}(?![А-ЯӨҮЁа-яөүё])", re.IGNORECASE)
+    for alias in ("уих", "сзх", "прокурор")
+}
+_CENTRAL_MINISTRY_RE = re.compile(r"төрийн\s+захиргааны\s+төв\s+байгууллага", re.IGNORECASE)
+_ADMIN_AGENCY_RE = re.compile(r"(?<!төв\s)төрийн\s+захиргааны\s+байгууллага", re.IGNORECASE)
+_ZASG_GAZAR_RE = re.compile(r"(?<![А-ЯӨҮЁа-яөүё])засгийн\s+газар(?![А-ЯӨҮЁа-яөүё])", re.IGNORECASE)
+
+
+def _alias_matches_text(alias: str, low_text: str) -> bool:
+    if alias in _SHORT_ALIAS_PATTERNS:
+        return bool(_SHORT_ALIAS_PATTERNS[alias].search(low_text))
+    if alias == "засгийн газар":
+        return bool(_ZASG_GAZAR_RE.search(low_text))
+    return alias in low_text
+
+
+def canonicalize_organ_name(raw_name: str) -> str:
+    """Map an organ alias or portfolio phrase to its canonical Mongolian state organ name."""
+    cleaned = re.sub(r"\s+", " ", (raw_name or "")).strip()
+    if not cleaned:
+        return ""
+    norm = normalize_term(cleaned)
+    for canonical in _SPECIFIC_ORGAN_ORDER:
+        if normalize_term(canonical) == norm:
+            return canonical
+    for canonical in _SPECIFIC_ORGAN_ORDER:
+        for alias in MONGOLIAN_STATE_ORGANS[canonical]:
+            if alias == norm or _alias_matches_text(alias, norm):
+                return canonical
+    for generic in ("Төрийн захиргааны төв байгууллага", "Төрийн захиргааны байгууллага"):
+        if normalize_term(generic) == norm or normalize_term(generic) in norm:
+            return generic
+    return cleaned
+
+
+def extract_organs_from_text(text: str) -> list[str]:
+    """Extract canonical Mongolian state organs from a clause, matching specific portfolios first."""
+    low = re.sub(r"\s+", " ", (text or "")).lower().strip()
+    if not low:
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(canonical: str) -> None:
+        if canonical not in seen:
+            seen.add(canonical)
+            found.append(canonical)
+
+    # 1. Specific agencies, regulators, ministries, apex & local organs
+    matched_ministry = False
+    matched_specific_agency = False
+    for canonical in _SPECIFIC_ORGAN_ORDER:
+        aliases = MONGOLIAN_STATE_ORGANS[canonical]
+        if any(_alias_matches_text(alias, low) for alias in aliases):
+            _add(canonical)
+            if canonical in _SECTORAL_MINISTRY_NAMES:
+                matched_ministry = True
+            elif normalize_term(canonical) not in {
+                "монгол улсын их хурал",
+                "монгол улсын засгийн газар",
+                "монгол улсын ерөнхийлөгч",
+                "засаг дарга",
+                "иргэдийн төлөөлөгчдийн хурал",
+            }:
+                matched_specific_agency = True
+
+    # 2. Generic "төрийн захиргааны төв байгууллага" ONLY when no portfolio qualifier precedes it
+    for m in _CENTRAL_MINISTRY_RE.finditer(low):
+        prefix_window = low[max(0, m.start() - 80) : m.start()]
+        if "асуудал эрхэлсэн" in prefix_window or matched_ministry:
+            continue
+        _add("Төрийн захиргааны төв байгууллага")
+        break
+
+    # 3. Generic "төрийн захиргааны байгууллага" ONLY when not part of "... төв байгууллага" or specific agency
+    for m in _ADMIN_AGENCY_RE.finditer(low):
+        prefix_window = low[max(0, m.start() - 80) : m.start()]
+        if "асуудал эрхэлсэн" in prefix_window and matched_specific_agency:
+            continue
+        _add("Төрийн захиргааны байгууллага")
+        break
+
+    # 4. Legacy fallback check for any STATE_ORGAN_PATTERNS not already covered
+    for organ_name, organ_re in STATE_ORGAN_PATTERNS:
+        if organ_re.search(text):
+            canon = canonicalize_organ_name(organ_name)
+            if normalize_term(canon) in _GENERIC_ORGAN_NAMES and (matched_ministry or "асуудал эрхэлсэн" in low):
+                continue
+            _add(canon)
+
+    return found
 
 DOMAIN_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     (
@@ -80,6 +382,12 @@ DOMAIN_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
             "хөрөнгө оруулалт",
             "бонд",
             "зээл",
+            "банк",
+            "төлбөрийн систем",
+            "үнэт цаас",
+            "даатгал",
+            "мөнгөний бодлого",
+            "валют",
         ),
     ),
     (
@@ -285,6 +593,107 @@ KGLLMEnricher = Callable[
 ]
 
 
+def extract_act_kg_entities_and_edges(
+    parsed: ParsedActResult,
+    known_titles: Optional[list[str]] = None,
+) -> tuple[list[KGEntity], list[KGEdge]]:
+    """Extract canonical state organ & referenced-law KG entities and edges for a parsed act."""
+    entities_by_norm: dict[str, KGEntity] = {}
+    edges: list[KGEdge] = []
+    seen_edges: set[tuple[str, str, Optional[str]]] = set()
+
+    def _get_or_create(name: str, entity_type: str) -> KGEntity:
+        canonical = canonicalize_organ_name(name) if entity_type == "STATE_ORGAN" else name.strip()
+        norm = normalize_term(canonical)
+        if norm not in entities_by_norm:
+            entities_by_norm[norm] = KGEntity(
+                id=str(uuid.uuid4()),
+                name=canonical,
+                normalized_name=norm,
+                entity_type=entity_type,
+            )
+        return entities_by_norm[norm]
+
+    act_entity = _get_or_create(parsed.title or "Тодорхойгүй хууль", "LEGISLATIVE_ACT")
+    act_norm = _canonicalize_law_name(parsed.title or "")
+
+    for prov in parsed.provisions:
+        for organ_name in extract_organs_from_text(prov.raw_text):
+            org_ent = _get_or_create(organ_name, "STATE_ORGAN")
+            ekey = ("ASSIGNS_MANDATE_TO", org_ent.normalized_name, prov.id)
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append(
+                    KGEdge(
+                        id=str(uuid.uuid4()),
+                        source_entity_id=act_entity.id,
+                        target_entity_id=org_ent.id,
+                        relation_type="ASSIGNS_MANDATE_TO",
+                        provision_id=prov.id,
+                    )
+                )
+
+        for ref_title in _extract_law_references(prov.raw_text, known_titles=known_titles):
+            if _canonicalize_law_name(ref_title) == act_norm:
+                continue
+            ref_ent = _get_or_create(ref_title, "REFERENCED_LAW")
+            ekey = ("REFERENCES_LAW", ref_ent.normalized_name, prov.id)
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append(
+                    KGEdge(
+                        id=str(uuid.uuid4()),
+                        source_entity_id=act_entity.id,
+                        target_entity_id=ref_ent.id,
+                        relation_type="REFERENCES_LAW",
+                        provision_id=prov.id,
+                    )
+                )
+
+    # Preserve pre-existing non-provision entities/edges (e.g. DB-loaded graphs without raw provisions)
+    old_ent_by_id = {e.id: e for e in parsed.entities}
+    for edge in parsed.edges:
+        old_target = old_ent_by_id.get(edge.target_entity_id)
+        if old_target is None:
+            continue
+        if edge.relation_type in {"ASSIGNS_MANDATE_TO", "MANDATE", "HAS_MANDATE", "ASSIGNED_TO"}:
+            canon = canonicalize_organ_name(old_target.name)
+            if normalize_term(canon) in _GENERIC_ORGAN_NAMES and any(
+                e_prov == edge.provision_id and rel == "ASSIGNS_MANDATE_TO"
+                for rel, _, e_prov in seen_edges
+            ):
+                continue
+            org_ent = _get_or_create(canon, "STATE_ORGAN")
+            ekey = ("ASSIGNS_MANDATE_TO", org_ent.normalized_name, edge.provision_id or "")
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append(
+                    KGEdge(
+                        id=edge.id or str(uuid.uuid4()),
+                        source_entity_id=act_entity.id,
+                        target_entity_id=org_ent.id,
+                        relation_type="ASSIGNS_MANDATE_TO",
+                        provision_id=edge.provision_id,
+                    )
+                )
+        elif edge.relation_type in {"REFERENCES_LAW", "REFERENCES", "REQUIRES", "AMENDS", "DEPENDS_ON"}:
+            ref_ent = _get_or_create(old_target.name, "REFERENCED_LAW")
+            ekey = ("REFERENCES_LAW", ref_ent.normalized_name, edge.provision_id or "")
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append(
+                    KGEdge(
+                        id=edge.id or str(uuid.uuid4()),
+                        source_entity_id=act_entity.id,
+                        target_entity_id=ref_ent.id,
+                        relation_type="REFERENCES_LAW",
+                        provision_id=edge.provision_id,
+                    )
+                )
+
+    return (list(entities_by_norm.values()), edges)
+
+
 class KnowledgeGraphAnalyzer:
     """Multi-hop Knowledge Graph analyzer for mandate collisions and cascade impacts."""
 
@@ -302,6 +711,7 @@ class KnowledgeGraphAnalyzer:
         source_url: str,
         is_draft: bool,
         known_titles: Optional[list[str]] = None,
+        edge_metadata: Optional[dict[str, dict[str, str]]] = None,
     ) -> _NormalizedActNode:
         norm_title = _canonicalize_law_name(parsed.title)
         node = _NormalizedActNode(
@@ -318,65 +728,29 @@ class KnowledgeGraphAnalyzer:
         seen_mandates: set[tuple[str, str]] = set()
         seen_refs: set[tuple[str, str]] = set()
 
-        for edge in parsed.edges:
-            target = ent_by_id.get(edge.target_entity_id)
-            if target is None:
-                continue
-            edge_prov: Optional[ParsedProvision] = node.provisions.get(edge.provision_id or "")
-            prov_code = edge_prov.provision_code if edge_prov else ""
-            raw_text = edge_prov.raw_text if edge_prov else ""
-            art_title = edge_prov.article_title if edge_prov else ""
-
-            if edge.relation_type == "ASSIGNS_MANDATE_TO":
-                norm_ag = normalize_term(target.name)
-                key = (norm_ag, prov_code or raw_text[:60])
+        # Pre-compute specific canonical organs extracted from each provision so generic
+        # legacy edges ("Төрийн захиргааны төв байгууллага") don't shadow sectoral ministries.
+        prov_specific_organs: dict[str, list[str]] = {}
+        for prov in parsed.provisions:
+            organs = extract_organs_from_text(prov.raw_text)
+            prov_specific_organs[prov.id] = organs
+            for organ_name in organs:
+                norm_ag = normalize_term(organ_name)
+                key = (norm_ag, prov.provision_code or prov.raw_text[:60])
                 if key not in seen_mandates:
                     seen_mandates.add(key)
                     node.mandates.append(
                         {
-                            "agency_name": target.name,
+                            "agency_name": organ_name,
                             "norm_agency": norm_ag,
-                            "provision_code": prov_code,
-                            "raw_text": raw_text,
-                            "article_title": art_title,
-                            "domains": extract_domain_labels(raw_text, art_title),
-                            "actions": _extract_action_tags(raw_text),
+                            "provision_code": prov.provision_code,
+                            "raw_text": prov.raw_text,
+                            "article_title": prov.article_title,
+                            "domains": extract_domain_labels(prov.raw_text, prov.article_title),
+                            "actions": _extract_action_tags(prov.raw_text),
+                            "domain_unspecified": False,
                         }
                     )
-            elif edge.relation_type == "REFERENCES_LAW":
-                ref_norm = _canonicalize_law_name(target.name)
-                if ref_norm and ref_norm != norm_title:
-                    key = (ref_norm, prov_code or raw_text[:60])
-                    if key not in seen_refs:
-                        seen_refs.add(key)
-                        node.references.append(
-                            {
-                                "target_title": target.name,
-                                "target_norm": ref_norm,
-                                "provision_code": prov_code,
-                                "raw_text": raw_text,
-                            }
-                        )
-
-        # Fallback extraction from provisions if edges were empty or incomplete
-        for prov in parsed.provisions:
-            for organ_name, organ_re in STATE_ORGAN_PATTERNS:
-                if organ_re.search(prov.raw_text):
-                    norm_ag = normalize_term(organ_name)
-                    key = (norm_ag, prov.provision_code or prov.raw_text[:60])
-                    if key not in seen_mandates:
-                        seen_mandates.add(key)
-                        node.mandates.append(
-                            {
-                                "agency_name": organ_name,
-                                "norm_agency": norm_ag,
-                                "provision_code": prov.provision_code,
-                                "raw_text": prov.raw_text,
-                                "article_title": prov.article_title,
-                                "domains": extract_domain_labels(prov.raw_text, prov.article_title),
-                                "actions": _extract_action_tags(prov.raw_text),
-                            }
-                        )
             for ref_clean in _extract_law_references(prov.raw_text, known_titles=known_titles):
                 ref_norm = _canonicalize_law_name(ref_clean)
                 if ref_norm and ref_norm != norm_title:
@@ -391,6 +765,100 @@ class KnowledgeGraphAnalyzer:
                                 "raw_text": prov.raw_text,
                             }
                         )
+
+        edge_meta_map = edge_metadata or {}
+        mandate_rels = {"ASSIGNS_MANDATE_TO", "MANDATE", "HAS_MANDATE", "ASSIGNED_TO"}
+        ref_rels = {"REFERENCES_LAW", "REFERENCES", "REQUIRES", "AMENDS", "DEPENDS_ON"}
+
+        for edge in parsed.edges:
+            meta = edge_meta_map.get(edge.id, {})
+            source = ent_by_id.get(edge.source_entity_id)
+            target = ent_by_id.get(edge.target_entity_id)
+            rel_upper = (edge.relation_type or "").upper().strip()
+
+            edge_prov: Optional[ParsedProvision] = node.provisions.get(edge.provision_id or "")
+            prov_code = (edge_prov.provision_code if edge_prov else "") or meta.get("provision_code", "")
+            raw_text = edge_prov.raw_text if edge_prov else ""
+            art_title = edge_prov.article_title if edge_prov else ""
+            explicit_domain = meta.get("domain", "").strip()
+
+            if rel_upper in mandate_rels:
+                # Support both (Law) -> [ASSIGNS_MANDATE_TO] -> (Organ) and (Organ) -> [MANDATE] -> (Domain)
+                organ_entity: Optional[KGEntity] = target
+                domain_from_target = ""
+                if (
+                    source is not None
+                    and source.entity_type == "STATE_ORGAN"
+                    and (target is None or target.entity_type != "STATE_ORGAN")
+                ):
+                    organ_entity = source
+                    if target is not None:
+                        domain_from_target = target.name
+                elif target is None:
+                    continue
+
+                if organ_entity is None:
+                    continue
+
+                canon_ag = canonicalize_organ_name(organ_entity.name)
+                norm_ag = normalize_term(canon_ag)
+
+                # Skip legacy generic organ edge if provision-level canonical extraction found a specific organ
+                if (
+                    norm_ag in _GENERIC_ORGAN_NAMES
+                    and edge_prov is not None
+                    and any(normalize_term(o) not in _GENERIC_ORGAN_NAMES for o in prov_specific_organs.get(edge_prov.id, []))
+                ):
+                    continue
+
+                domain_seed = explicit_domain or domain_from_target
+                if domain_seed:
+                    domains = list(
+                        dict.fromkeys(
+                            [domain_seed] + extract_domain_labels(f"{domain_seed} {raw_text}", art_title or parsed.title)
+                        )
+                    )
+                    domain_unspecified = False
+                elif raw_text or art_title:
+                    domains = extract_domain_labels(raw_text, art_title)
+                    domain_unspecified = False
+                else:
+                    # DB pre-indexed act without raw provisions: infer from act title if possible
+                    domains = extract_domain_labels(parsed.title, parsed.title)
+                    domain_unspecified = domains == ["Ерөнхий төрийн удирдлага"]
+
+                key = (norm_ag, prov_code or explicit_domain or raw_text[:60])
+                if key not in seen_mandates:
+                    seen_mandates.add(key)
+                    node.mandates.append(
+                        {
+                            "agency_name": canon_ag,
+                            "norm_agency": norm_ag,
+                            "provision_code": prov_code,
+                            "raw_text": raw_text,
+                            "article_title": art_title,
+                            "domains": domains,
+                            "actions": _extract_action_tags(f"{raw_text} {explicit_domain}"),
+                            "domain_unspecified": domain_unspecified,
+                        }
+                    )
+            elif rel_upper in ref_rels:
+                if target is None:
+                    continue
+                ref_norm = _canonicalize_law_name(target.name)
+                if ref_norm and ref_norm != norm_title:
+                    key = (ref_norm, prov_code or raw_text[:60])
+                    if key not in seen_refs:
+                        seen_refs.add(key)
+                        node.references.append(
+                            {
+                                "target_title": target.name,
+                                "target_norm": ref_norm,
+                                "provision_code": prov_code,
+                                "raw_text": raw_text,
+                            }
+                        )
+
         return node
 
     def _normalize_act_dict(
@@ -428,34 +896,98 @@ class KnowledgeGraphAnalyzer:
                 )
 
         entities: list[KGEntity] = []
+        ent_by_id: dict[str, KGEntity] = {}
+        ent_by_norm: dict[str, KGEntity] = {}
+
+        def _register_entity(ent: KGEntity) -> KGEntity:
+            if ent.id not in ent_by_id:
+                entities.append(ent)
+                ent_by_id[ent.id] = ent
+            if ent.normalized_name and ent.normalized_name not in ent_by_norm:
+                ent_by_norm[ent.normalized_name] = ent
+            return ent
+
         for idx, raw_e in enumerate(item.get("entities") or [], start=1):
             if isinstance(raw_e, KGEntity):
-                entities.append(raw_e)
+                _register_entity(raw_e)
             elif isinstance(raw_e, dict):
-                name = str(raw_e.get("name") or "")
-                entities.append(
+                name = str(raw_e.get("name") or "").strip()
+                norm_name = str(raw_e.get("normalized_name") or normalize_term(name))
+                ent_id = str(raw_e.get("id") or f"e-{idx}-{norm_name or idx}")
+                _register_entity(
                     KGEntity(
-                        id=str(raw_e.get("id") or f"e-{idx}"),
+                        id=ent_id,
                         name=name,
-                        normalized_name=str(raw_e.get("normalized_name") or normalize_term(name)),
+                        normalized_name=norm_name,
                         entity_type=str(raw_e.get("entity_type") or "STATE_ORGAN"),
                     )
                 )
 
         edges: list[KGEdge] = []
+        edge_metadata: dict[str, dict[str, str]] = {}
         for idx, raw_edge in enumerate(item.get("edges") or [], start=1):
             if isinstance(raw_edge, KGEdge):
                 edges.append(raw_edge)
             elif isinstance(raw_edge, dict):
+                edge_id = str(raw_edge.get("id") or f"edge-{idx}")
+                rel_type = str(raw_edge.get("relation_type") or "")
+                rel_upper = rel_type.upper().strip()
+
+                src_id = str(raw_edge.get("source_entity_id") or "")
+                src_name = str(raw_edge.get("source_name") or "").strip()
+                if (not src_id or src_id not in ent_by_id) and src_name:
+                    src_norm = normalize_term(src_name)
+                    matched_src = ent_by_norm.get(src_norm)
+                    if matched_src is None:
+                        inferred_src_type = (
+                            "LEGISLATIVE_ACT"
+                            if _canonicalize_law_name(src_name) == _canonicalize_law_name(title)
+                            else "STATE_ORGAN"
+                        )
+                        matched_src = _register_entity(
+                            KGEntity(
+                                id=src_id or f"e-src-{idx}-{uuid.uuid4().hex[:6]}",
+                                name=src_name,
+                                normalized_name=src_norm,
+                                entity_type=inferred_src_type,
+                            )
+                        )
+                    src_id = matched_src.id
+
+                tgt_id = str(raw_edge.get("target_entity_id") or "")
+                tgt_name = str(raw_edge.get("target_name") or "").strip()
+                if (not tgt_id or tgt_id not in ent_by_id) and tgt_name:
+                    tgt_norm = normalize_term(tgt_name)
+                    matched_tgt = ent_by_norm.get(tgt_norm)
+                    if matched_tgt is None:
+                        inferred_tgt_type = (
+                            "REFERENCED_LAW"
+                            if rel_upper in {"REFERENCES_LAW", "REFERENCES", "REQUIRES", "AMENDS", "DEPENDS_ON"}
+                            else "STATE_ORGAN"
+                        )
+                        matched_tgt = _register_entity(
+                            KGEntity(
+                                id=tgt_id or f"e-tgt-{idx}-{uuid.uuid4().hex[:6]}",
+                                name=tgt_name,
+                                normalized_name=tgt_norm,
+                                entity_type=inferred_tgt_type,
+                            )
+                        )
+                    tgt_id = matched_tgt.id
+
                 edges.append(
                     KGEdge(
-                        id=str(raw_edge.get("id") or f"edge-{idx}"),
-                        source_entity_id=str(raw_edge.get("source_entity_id") or ""),
-                        target_entity_id=str(raw_edge.get("target_entity_id") or ""),
-                        relation_type=str(raw_edge.get("relation_type") or ""),
+                        id=edge_id,
+                        source_entity_id=src_id,
+                        target_entity_id=tgt_id,
+                        relation_type=rel_type,
                         provision_id=raw_edge.get("provision_id"),
                     )
                 )
+                edge_metadata[edge_id] = {
+                    "domain": str(raw_edge.get("domain") or ""),
+                    "provision_code": str(raw_edge.get("provision_code") or ""),
+                }
 
         synthetic_parsed = ParsedActResult(
             title=title,
@@ -463,7 +995,13 @@ class KnowledgeGraphAnalyzer:
             entities=entities,
             edges=edges,
         )
-        node = self._normalize_parsed_act(synthetic_parsed, src_url, is_draft=False, known_titles=known_titles)
+        node = self._normalize_parsed_act(
+            synthetic_parsed,
+            src_url,
+            is_draft=False,
+            known_titles=known_titles,
+            edge_metadata=edge_metadata,
+        )
 
         # Support shorthand mandates & referenced_laws fields in active_acts_graph
         for m in item.get("mandates") or []:
@@ -484,15 +1022,17 @@ class KnowledgeGraphAnalyzer:
             else:
                 continue
             if ag_name:
+                canon_ag = canonicalize_organ_name(ag_name)
                 node.mandates.append(
                     {
-                        "agency_name": ag_name,
-                        "norm_agency": normalize_term(ag_name),
+                        "agency_name": canon_ag,
+                        "norm_agency": normalize_term(canon_ag),
                         "provision_code": m_code,
                         "raw_text": m_text,
                         "article_title": "",
                         "domains": m_domains,
                         "actions": _extract_action_tags(m_text),
+                        "domain_unspecified": False,
                     }
                 )
 
@@ -561,14 +1101,12 @@ class KnowledgeGraphAnalyzer:
 
         for d_m in draft_node.mandates:
             norm_ag = d_m["norm_agency"]
-            if norm_ag not in IMPLEMENTING_AGENCY_NAMES and not any(
-                base in norm_ag for base in IMPLEMENTING_AGENCY_NAMES
-            ):
+            if norm_ag not in IMPLEMENTING_AGENCY_NAMES:
                 continue
 
             for a_node in active_nodes:
                 for a_m in a_node.mandates:
-                    if a_m["norm_agency"] != norm_ag and norm_ag not in a_m["norm_agency"] and a_m["norm_agency"] not in norm_ag:
+                    if a_m["norm_agency"] != norm_ag:
                         continue
                     shared_domains = [d for d in d_m["domains"] if d in a_m["domains"]]
                     # Strip agency name before measuring subject-matter lexical similarity
@@ -581,9 +1119,14 @@ class KnowledgeGraphAnalyzer:
                         fallback_domain not in d_m["domains"]
                         and fallback_domain not in a_m["domains"]
                     )
+                    allow_unscoped_regulator = (
+                        bool(a_m.get("domain_unspecified"))
+                        and norm_ag not in _GENERIC_ORGAN_NAMES
+                        and norm_ag not in {"монгол улсын засгийн газар", "засгийн газар", "засаг дарга"}
+                    )
                     if both_specific and not shared_domains:
                         continue
-                    if not shared_domains and lex < 0.25:
+                    if not shared_domains and not allow_unscoped_regulator and lex < 0.25:
                         continue
 
                     domain_label = shared_domains[0] if shared_domains else d_m["domains"][0]
@@ -606,7 +1149,9 @@ class KnowledgeGraphAnalyzer:
             d_m = entry["draft_mandate"]
             active_hits = entry["active_hits"]
             involved_laws = [draft_node.title] + [a_node.title for a_node, _, _, _ in active_hits]
-            source_urls = list(dict.fromkeys(a_node.source_url for a_node, _, _, _ in active_hits))
+            source_urls = list(
+                dict.fromkeys(a_node.source_url for a_node, _, _, _ in active_hits if a_node.source_url)
+            )
 
             path_parts = [
                 f"«{draft_node.title}» ({d_m['provision_code'] or 'төсөл'}) "
@@ -799,7 +1344,7 @@ class KnowledgeGraphAnalyzer:
             for title in cascade_laws[1:]:
                 n = node_by_norm.get(_canonicalize_law_name(title))
                 url = n.source_url if n else resolve_verified_legalinfo_url(title)
-                if url not in cascade_urls:
+                if url and url not in cascade_urls:
                     cascade_urls.append(url)
 
             path_segments: list[str] = []
@@ -864,3 +1409,6 @@ class KnowledgeGraphAnalyzer:
         if should_use_llm and self.llm_enricher is not None:
             return await self.llm_enricher(insights, draft_parsed, active_acts_graph)
         return insights
+
+
+LegislativeKGAnalyzer = KnowledgeGraphAnalyzer

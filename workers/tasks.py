@@ -8,12 +8,16 @@ import inspect
 import os
 import threading
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import numpy as np
 
+from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
+from ai.kg_analyzer import KnowledgeGraphAnalyzer
 from ai.reranker import CandidateReranker
+from ai.zzs_generator import ZZSCompanionGenerator
 from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text
 from llm_overlap_auditor import LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result
 from mn_legal_overlap_mvp import (
@@ -365,6 +369,9 @@ class AuditJobManager:
         auditor: Optional[LegislativeOverlapAuditor] = None,
         reranker: Optional[CandidateReranker] = None,
         parser: Optional[MongolianLegalParser] = None,
+        gap_detector: Optional[LegalGapDetector] = None,
+        kg_analyzer: Optional[KnowledgeGraphAnalyzer] = None,
+        zzs_generator: Optional[ZZSCompanionGenerator] = None,
     ) -> None:
         self.job_store = job_store or InMemoryJobStore()
         self.legal_store = legal_store or self.job_store
@@ -372,6 +379,9 @@ class AuditJobManager:
         self.auditor = auditor or LegislativeOverlapAuditor()
         self.reranker = reranker or CandidateReranker()
         self.parser = parser or MongolianLegalParser()
+        self.gap_detector = gap_detector or LegalGapDetector()
+        self.kg_analyzer = kg_analyzer or KnowledgeGraphAnalyzer()
+        self.zzs_generator = zzs_generator or ZZSCompanionGenerator()
         self._async_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._threads: dict[str, threading.Thread] = {}
 
@@ -398,7 +408,10 @@ class AuditJobManager:
     def submit_celery(self, payload: dict[str, Any], user_id: Optional[str] = None) -> str:
         """Enqueue a draft audit job onto Celery/Redis."""
         job_id = self.create_and_queue(payload, user_id=user_id)
-        run_draft_audit_job.delay(job_id, payload)
+        enriched_payload = dict(payload)
+        if user_id and not enriched_payload.get("user_id"):
+            enriched_payload["user_id"] = user_id
+        run_draft_audit_job.delay(job_id, enriched_payload)
         return job_id
 
     def submit_local_async(
@@ -409,14 +422,17 @@ class AuditJobManager:
     ) -> str:
         """Execute a draft audit job asynchronously in-process (event loop task or daemon thread)."""
         jid = self.create_and_queue(payload, user_id=user_id, job_id=job_id)
+        enriched_payload = dict(payload)
+        if user_id and not enriched_payload.get("user_id"):
+            enriched_payload["user_id"] = user_id
         try:
             loop = asyncio.get_running_loop()
-            task = loop.create_task(self.run_job_async(jid, payload))
+            task = loop.create_task(self.run_job_async(jid, enriched_payload))
             self._async_tasks[jid] = task
         except RuntimeError:
             thread = threading.Thread(
                 target=self._run_job_thread_safe,
-                args=(jid, payload),
+                args=(jid, enriched_payload),
                 daemon=True,
                 name=f"audit-job-{jid[:8]}",
             )
@@ -462,7 +478,7 @@ class AuditJobManager:
         return self.parser.parse(cleaned_text or draft_text, draft_title)
 
     def _audit_candidate_sync(self, candidate: CandidateOverlap, use_llm: bool) -> dict[str, Any]:
-        if not use_llm or self.auditor._client is None:
+        if not use_llm:
             res = sanitize_llm_result(heuristic_audit(candidate), candidate)
             return {
                 "draft_provision_code": candidate.draft_provision_code,
@@ -470,6 +486,7 @@ class AuditJobManager:
                 "draft_raw_text": candidate.draft_raw_text,
                 "matched_act_id": candidate.matched_act_id,
                 "matched_act_title": candidate.matched_act_title,
+                "matched_source_url": getattr(candidate, "matched_source_url", None) or "",
                 "matched_provision_code": candidate.matched_provision_code,
                 "matched_article_title": candidate.matched_article_title,
                 "matched_raw_text": candidate.matched_raw_text,
@@ -478,9 +495,27 @@ class AuditJobManager:
                 "combined_score": candidate.combined_score,
                 "term_match": candidate.term_match,
                 "auditor_model": "heuristic",
+                "audit_engine": "heuristic_fallback",
+                "audit_warning": None,
                 **res.model_dump(),
             }
         return asyncio.run(self.auditor.audit_pair(candidate, use_llm=True))
+
+    def _load_active_kg_graph(self) -> list[dict[str, Any]]:
+        if hasattr(self.legal_store, "list_kg_graph_for_active_acts"):
+            try:
+                graph = self.legal_store.list_kg_graph_for_active_acts()
+                if graph:
+                    return list(graph)
+            except Exception:
+                pass
+        if hasattr(self.legal_store, "list_acts"):
+            try:
+                acts = list(self.legal_store.list_acts())
+                return [a for a in acts if not a.get("is_draft")]
+            except Exception:
+                return []
+        return []
 
     def _finalize_findings(
         self,
@@ -492,42 +527,120 @@ class AuditJobManager:
         draft_act_id: Optional[str],
         job_id: str,
         save_findings: bool,
+        payload: Optional[dict[str, Any]] = None,
+        gap_dicts: Optional[list[dict[str, Any]]] = None,
+        kg_dicts: Optional[list[dict[str, Any]]] = None,
+        zzs_dicts: Optional[list[dict[str, Any]]] = None,
+        llm_warnings: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        findings = [f for f in raw_findings if f["overlap_type"] != "NO_OVERLAP"]
+        payload = payload or {}
+        findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
         deduped: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, str]] = set()
+        warnings_list: list[str] = list(llm_warnings or [])
+
+        for f in raw_findings:
+            w = f.get("audit_warning")
+            if w and w not in warnings_list:
+                warnings_list.append(str(w))
+
         for f in findings:
-            key = (f["draft_provision_code"], f["matched_act_title"], f["matched_provision_code"])
+            key = (
+                str(f.get("draft_provision_code", "")),
+                str(f.get("matched_act_title", "")),
+                str(f.get("matched_provision_code", "")),
+            )
             if key not in seen_keys:
                 seen_keys.add(key)
+                f.setdefault("id", str(uuid.uuid4()))
+                f.setdefault("review_status", "pending")
+                f.setdefault("review_note", "")
+                if not f.get("matched_source_url"):
+                    f["matched_source_url"] = resolve_verified_legalinfo_url(str(f.get("matched_act_title", "")))
+                f.setdefault("disclaimer", PRELIMINARY_DISCLAIMER_MN)
                 deduped.append(f)
 
         severity_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "NONE": 3}
-        deduped.sort(key=lambda x: (severity_order.get(x["severity"], 9), -float(x["combined_score"])))
+        deduped.sort(key=lambda x: (severity_order.get(str(x.get("severity")), 9), -float(x.get("combined_score", 0.0))))
 
         if save_findings and draft_act_id and deduped:
             _save_findings_compat(self.legal_store, draft_act_id, deduped, job_id=job_id)
 
+        use_llm = bool(payload.get("use_llm", False))
+        any_fallback = any(f.get("audit_engine") == "heuristic_fallback" for f in raw_findings) or (
+            use_llm and self.auditor.client is None
+        )
+        audit_engine = "heuristic_fallback" if (not use_llm or any_fallback) else "llm"
+
+        gaps_out = gap_dicts if gap_dicts is not None else [asdict(g) for g in self.gap_detector.analyze(parsed)]
+        if kg_dicts is not None:
+            kg_out = kg_dicts
+        else:
+            active_graph = self._load_active_kg_graph()
+            kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, deduped)]
+        if zzs_dicts is not None:
+            zzs_out = zzs_dicts
+        else:
+            zzs_out = [asdict(z) for z in self.zzs_generator.generate(parsed.title, deduped)]
+
         summary = {
             "total_draft_provisions": len(parsed.provisions),
+            "candidate_pairs_evaluated": len(filtered_candidates),
+            "raw_candidates_before_rerank": len(raw_candidates),
             "raw_candidates": len(raw_candidates),
             "reranked_candidates": len(filtered_candidates),
             "llm_reduction_pct": reduction_pct,
             "total_findings": len(deduped),
-            "high_severity": sum(1 for f in deduped if f["severity"] == "HIGH"),
-            "medium_severity": sum(1 for f in deduped if f["severity"] == "MEDIUM"),
-            "low_severity": sum(1 for f in deduped if f["severity"] == "LOW"),
-            "exact_duplicate": sum(1 for f in deduped if f["overlap_type"] == "EXACT_DUPLICATE"),
-            "mandate_overlap": sum(1 for f in deduped if f["overlap_type"] == "MANDATE_OVERLAP"),
-            "norm_contradiction": sum(1 for f in deduped if f["overlap_type"] == "NORM_CONTRADICTION"),
-            "term_conflict": sum(1 for f in deduped if f["overlap_type"] == "TERM_CONFLICT"),
+            "high_severity": sum(1 for f in deduped if f.get("severity") == "HIGH"),
+            "medium_severity": sum(1 for f in deduped if f.get("severity") == "MEDIUM"),
+            "low_severity": sum(1 for f in deduped if f.get("severity") == "LOW"),
+            "exact_duplicate": sum(1 for f in deduped if f.get("overlap_type") == "EXACT_DUPLICATE"),
+            "mandate_overlap": sum(1 for f in deduped if f.get("overlap_type") == "MANDATE_OVERLAP"),
+            "norm_contradiction": sum(1 for f in deduped if f.get("overlap_type") == "NORM_CONTRADICTION"),
+            "term_conflict": sum(1 for f in deduped if f.get("overlap_type") == "TERM_CONFLICT"),
+            "gaps_detected": len(gaps_out),
+            "kg_insights_count": len(kg_out),
+            "zzs_proposals_count": len(zzs_out),
         }
-        return {
+        audit_id = draft_act_id or job_id
+        report = {
+            "audit_id": audit_id,
             "job_id": job_id,
             "draft_title": parsed.title,
+            "filename": str(payload.get("filename") or ""),
+            "use_llm": use_llm,
+            "audit_engine": audit_engine,
+            "llm_warnings": warnings_list,
+            "embedding_mode": self.embedder.active_mode,
+            "embedding_model": self.embedder.active_model,
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
             "summary": summary,
             "findings": deduped,
+            "gaps": gaps_out,
+            "kg_insights": kg_out,
+            "zzs_proposals": zzs_out,
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
+        if save_findings and hasattr(self.legal_store, "save_audit_run"):
+            try:
+                retention_days = int(os.getenv("AUDIT_RETENTION_DAYS", "90") or "90")
+                src_fmt = "pdf" if str(payload.get("filename", "")).lower().endswith(".pdf") else (
+                    "docx" if payload.get("docx_b64") else "text"
+                )
+                self.legal_store.save_audit_run(
+                    audit_id=audit_id,
+                    draft_title=parsed.title,
+                    report_json=report,
+                    summary_json=summary,
+                    total_provisions=len(parsed.provisions),
+                    source_format=src_fmt,
+                    user_id=payload.get("user_id"),
+                    username=payload.get("username"),
+                    retention_days=retention_days,
+                )
+            except Exception:
+                pass
+        return report
 
     def run_job_sync(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a full draft audit job synchronously, updating progress step-by-step."""
@@ -596,6 +709,36 @@ class AuditJobManager:
 
             use_llm = bool(payload.get("use_llm", False))
             raw_findings = [self._audit_candidate_sync(cand, use_llm=use_llm) for cand in filtered_candidates]
+            warnings: list[str] = []
+            if use_llm:
+                gaps_out, gap_warns = asyncio.run(self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor))
+                warnings.extend(gap_warns)
+            else:
+                gaps_out = [asdict(g) for g in self.gap_detector.analyze(parsed)]
+
+            active_graph = self._load_active_kg_graph()
+            kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
+            if use_llm:
+                zzs_bundle, zzs_warns = asyncio.run(
+                    self.zzs_generator.generate_with_llm(
+                        parsed.title,
+                        [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
+                        gaps_out,
+                        kg_out,
+                        auditor=self.auditor,
+                        use_llm=True,
+                    )
+                )
+                zzs_out = list(zzs_bundle.get("proposals") or [])
+                warnings.extend(zzs_warns)
+            else:
+                zzs_out = [
+                    asdict(z)
+                    for z in self.zzs_generator.generate(
+                        parsed.title,
+                        [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
+                    )
+                ]
 
             result_json = self._finalize_findings(
                 parsed=parsed,
@@ -606,6 +749,11 @@ class AuditJobManager:
                 draft_act_id=draft_act_id,
                 job_id=job_id,
                 save_findings=save_findings,
+                payload=payload,
+                gap_dicts=gaps_out,
+                kg_dicts=kg_out,
+                zzs_dicts=zzs_out,
+                llm_warnings=warnings,
             )
             self.job_store.update_job(
                 job_id,
@@ -700,7 +848,7 @@ class AuditJobManager:
             )
 
             use_llm = bool(payload.get("use_llm", False))
-            if use_llm and self.auditor._client is not None:
+            if use_llm:
                 raw_findings = await self.auditor.audit_candidates(
                     filtered_candidates,
                     use_llm=True,
@@ -710,6 +858,36 @@ class AuditJobManager:
                 raw_findings = [
                     self._audit_candidate_sync(cand, use_llm=False)
                     for cand in filtered_candidates
+                ]
+
+            warnings: list[str] = []
+            if use_llm:
+                gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor)
+                warnings.extend(gap_warns)
+            else:
+                gaps_out = [asdict(g) for g in await asyncio.to_thread(self.gap_detector.analyze, parsed)]
+
+            active_graph = await asyncio.to_thread(self._load_active_kg_graph)
+            kg_out = [asdict(k) for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, active_graph, raw_findings)]
+            if use_llm:
+                zzs_bundle, zzs_warns = await self.zzs_generator.generate_with_llm(
+                    parsed.title,
+                    [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
+                    gaps_out,
+                    kg_out,
+                    auditor=self.auditor,
+                    use_llm=True,
+                )
+                zzs_out = list(zzs_bundle.get("proposals") or [])
+                warnings.extend(zzs_warns)
+            else:
+                zzs_out = [
+                    asdict(z)
+                    for z in await asyncio.to_thread(
+                        self.zzs_generator.generate,
+                        parsed.title,
+                        [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
+                    )
                 ]
 
             result_json = await asyncio.to_thread(
@@ -722,6 +900,11 @@ class AuditJobManager:
                 draft_act_id,
                 job_id,
                 save_findings,
+                payload,
+                gaps_out,
+                kg_out,
+                zzs_out,
+                warnings,
             )
             await asyncio.to_thread(
                 self.job_store.update_job,
@@ -753,5 +936,9 @@ def run_draft_audit_job(self: Any, job_id: str, payload: dict[str, Any]) -> dict
     """Celery task entrypoint for background draft legislative overlap auditing."""
     db_url = payload.get("database_url") or os.getenv("DATABASE_URL")
     store = create_legal_store(db_url)
-    manager = AuditJobManager(job_store=store, legal_store=store)
-    return manager.run_job_sync(job_id=job_id, payload=payload)
+    try:
+        manager = AuditJobManager(job_store=store, legal_store=store)
+        return manager.run_job_sync(job_id=job_id, payload=payload)
+    finally:
+        if hasattr(store, "close"):
+            store.close()

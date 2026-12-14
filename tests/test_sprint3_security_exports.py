@@ -247,32 +247,32 @@ def test_password_auth_and_store_lookup(monkeypatch: pytest.MonkeyPatch):
     assert mgr.authenticate("pg_analyst", "bad-pass", store=store) is None
 
 
-def test_dan_sso_adapter_mock_exchange():
-    adapter = DANSSOAdapter(client_id="parl-audit-app", default_role="reader")
-    url = adapter.get_authorization_url(state="xyz-state-123")
-    assert "state=xyz-state-123" in url
-    assert "client_id=parl-audit-app" in url
+def test_dan_sso_adapter_state_flag_and_no_mock_profile(monkeypatch: pytest.MonkeyPatch):
+    import inspect
 
-    user = adapter.exchange_code_for_user(
-        code="auth-code-001",
-        mock_profile={
-            "sub": "dan-998877",
-            "preferred_username": "УБ90010112",
-            "email": "expert@parliament.mn",
-            "role": "analyst",
-            "daily_quota": 300,
-        },
-    )
-    assert user.id == "dan-998877"
-    assert user.username == "УБ90010112"
-    assert user.role == "analyst"
-    assert user.daily_quota == 300
+    monkeypatch.delenv("DAN_SSO_ENABLED", raising=False)
+    adapter = DANSSOAdapter(client_id="parl-audit-app", default_role="reader")
+    assert adapter.is_enabled() is False
+
+    monkeypatch.setenv("DAN_SSO_ENABLED", "true")
+    assert adapter.is_enabled() is True
+
+    sig = inspect.signature(adapter.exchange_code_for_user)
+    assert "mock_profile" not in sig.parameters
+
+    state_tok = adapter.create_signed_state(secret="dan-state-secret-key-at-least-32-chars")
+    assert adapter.verify_signed_state(state_tok, secret="dan-state-secret-key-at-least-32-chars") is True
+    assert adapter.verify_signed_state("forged-state", secret="dan-state-secret-key-at-least-32-chars") is False
+
+    url = adapter.get_authorization_url(state=state_tok)
+    assert f"state={state_tok}" in url
+    assert "client_id=parl-audit-app" in url
 
     with pytest.raises(AuthenticationError):
         adapter.exchange_code_for_user(code="")
 
     with pytest.raises(AuthenticationError):
-        adapter.exchange_code_for_user(code="real-code-without-secret", mock_profile=None)
+        adapter.exchange_code_for_user(code="real-code-without-secret")
 
 
 def test_fastapi_rbac_dependencies(monkeypatch: pytest.MonkeyPatch):
@@ -458,7 +458,8 @@ def test_mns5140_docx_compliance_and_content():
                 all_text_parts.append(cell.text)
     full_text = "\n".join(all_text_parts)
 
-    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" in full_text
+    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" not in full_text
+    assert "ХУУЛЬ ЗҮЙН ДҮГНЭЛТИЙН ТӨСӨЛ (УРЬДЧИЛСАН AI ШИНЖИЛГЭЭ)" in full_text
     assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ, ЗӨРЧЛИЙН ДҮГНЭЛТ" in full_text
     assert "2026 оны 12 дугаар сарын 14-ны өдөр" in full_text
     assert PRELIMINARY_DISCLAIMER_MN in full_text
@@ -470,9 +471,23 @@ def test_mns5140_docx_compliance_and_content():
     assert "MANDATE_COLLISION" in full_text
     assert "DRAFT_ZZS" in full_text
 
+    # Empty registration_no should not fabricate ХЗД-... default
+    no_reg_report = _sample_audit_report()
+    no_reg_report.pop("registration_no", None)
+    no_reg_docx = Document(io.BytesIO(generate_mns5140_docx(no_reg_report)))
+    no_reg_text = "\n".join(
+        cell.text for tbl in no_reg_docx.tables for row in tbl.rows for cell in row.cells
+    )
+    assert "Бүртгэлийн №: ____" in no_reg_text
+    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" not in no_reg_text
+
 
 def test_mns5140_pdf_cyrillic_and_readability():
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph, SimpleDocTemplate
+
     report = _sample_audit_report()
+    report["draft_title"] = "Кирилл тод текст ₮ №"
     pdf_bytes = generate_mns5140_pdf(report)
     assert pdf_bytes.startswith(b"%PDF-")
 
@@ -480,12 +495,25 @@ def test_mns5140_pdf_cyrillic_and_readability():
     assert len(reader.pages) >= 1
     full_text = "\n".join((page.extract_text() or "") for page in reader.pages)
 
+    assert "УЛСЫН ИХ ХУРЛЫН ТАМГЫН ГАЗАР" not in full_text
+    assert "ХУУЛЬ ЗҮЙН ДҮГНЭЛТИЙН ТӨСӨЛ (УРЬДЧИЛСАН AI ШИНЖИЛГЭЭ)" in full_text
     assert "ТӨСЛИЙН ХУУЛЬ ЗҮЙН ДАВХАРДАЛ" in full_text
+    assert "Кирилл тод текст ₮ №" in full_text
     assert "https://legalinfo.mn/mn/detail?lawId=8665" in full_text
     assert "урьдчилсан шинжилгээний лавлагаа" in full_text
     assert "ерөнхий үнэлгээг заавал хийлгэнэ" in full_text
     assert "MISSING_LIABILITY" in full_text
     assert "DRAFT_ZZS" in full_text
+
+    # Verify registerFontFamily("MNCyrillic", ...) renders bold Cyrillic <b>...</b> without Helvetica fallback
+    bold_buf = io.BytesIO()
+    bold_doc = SimpleDocTemplate(bold_buf)
+    bold_style = ParagraphStyle("BoldTest", fontName="MNCyrillic", fontSize=11)
+    bold_doc.build([Paragraph("<b>Кирилл тод текст ₮ №</b>", bold_style)])
+    bold_pdf = bold_buf.getvalue()
+    assert bold_pdf.startswith(b"%PDF-")
+    bold_text = "\n".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(bold_pdf)).pages)
+    assert "Кирилл тод текст ₮ №" in bold_text
 
 
 def test_redline_docx_comments_and_track_changes():
@@ -530,3 +558,49 @@ def test_redline_docx_comments_and_track_changes():
     # Must reopen cleanly in python-docx with zero errors
     reopened = Document(io.BytesIO(redlined))
     assert len(reopened.paragraphs) >= 3
+
+
+def test_redline_docx_unmatched_finding_is_non_destructive():
+    orig_bytes = _sample_draft_docx_bytes()
+    orig_doc = Document(io.BytesIO(orig_bytes))
+    orig_texts = [p.text for p in orig_doc.paragraphs]
+
+    unmatched_findings = [
+        {
+            "draft_provision_code": "99.9",
+            "draft_raw_text": "99.9. Баримт бичгийн эх дотор огт таарахгүй шинэ заалт.",
+            "matched_act_title": "Татварын ерөнхий хууль",
+            "matched_provision_code": "12.4",
+            "matched_raw_text": "12.4. Татварын тайлан гаргах хугацаа.",
+            "overlap_type": "NORM_CONTRADICTION",
+            "severity": "HIGH",
+            "legal_reasoning": "Шууд таарах догол мөр олдоогүй.",
+            "suggested_draft_revision": "99.9. Татварын ерөнхий хуулийн 12.4-т нийцүүлэн найруулах.",
+        }
+    ]
+
+    redlined = generate_redline_docx(orig_bytes, unmatched_findings, author="Монгол AI Шинжээч")
+    assert validate_uploaded_document(redlined, "redlined_unmatched.docx") == "docx"
+
+    reopened = Document(io.BytesIO(redlined))
+    reopened_texts = [p.text for p in reopened.paragraphs]
+    # Every original paragraph (including the final paragraph!) must remain completely intact
+    assert reopened_texts[: len(orig_texts)] == orig_texts
+    assert "Шууд холбох боломжгүй / Хавсралт санал" in reopened_texts
+    assert any("99.9. Баримт бичгийн эх дотор огт таарахгүй шинэ заалт." in t for t in reopened_texts)
+
+    with zipfile.ZipFile(io.BytesIO(redlined), "r") as zf:
+        doc_root = etree.fromstring(zf.read("word/document.xml"))
+        comments_root = etree.fromstring(zf.read("word/comments.xml"))
+
+    ns = {"w": W_NS}
+    # Non-destructive: zero <w:del> or <w:ins> elements injected for unmatched findings
+    assert len(doc_root.xpath(".//w:del", namespaces=ns)) == 0
+    assert len(doc_root.xpath(".//w:ins", namespaces=ns)) == 0
+    assert len(doc_root.xpath(".//w:commentRangeStart", namespaces=ns)) == 1
+    assert len(doc_root.xpath(".//w:commentReference", namespaces=ns)) == 1
+
+    comments_text = "".join(str(t) for t in comments_root.xpath(".//w:t/text()", namespaces=ns))
+    assert "Татварын ерөнхий хууль" in comments_text
+    assert "99.9. Татварын ерөнхий хуулийн 12.4-т нийцүүлэн найруулах." in comments_text
+    assert "HIGH" in comments_text

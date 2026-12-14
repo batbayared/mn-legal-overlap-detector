@@ -150,6 +150,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Max catalog pages per act type during live crawl (default: 40).",
     )
     parser.add_argument(
+        "--top-n",
+        type=int,
+        default=None,
+        help="Limit crawl and sync to the top N discovered acts (e.g. --top-n 100).",
+    )
+    parser.add_argument(
+        "--category-id",
+        type=str,
+        default="27",
+        help="Legalinfo.mn filtercategorytypeid (default: '27' = Монгол Улсын хууль).",
+    )
+    parser.add_argument(
+        "--max-budget-usd",
+        type=float,
+        default=5.0,
+        help="Hard maximum OpenRouter embedding spend cap in USD (default: 5.0).",
+    )
+    parser.add_argument(
+        "--approve-pilot-budget",
+        type=float,
+        default=None,
+        help="Explicit USD budget approval for a Top-100 pilot run (must be <= --max-budget-usd).",
+    )
+    parser.add_argument(
+        "--live-pilot",
+        action="store_true",
+        help="Run live Legalinfo.mn pilot crawl & sync (defaults --top-n to 100).",
+    )
+    parser.add_argument(
         "--db-url",
         type=str,
         default=None,
@@ -184,21 +213,29 @@ def run_fixture_sync(args: argparse.Namespace) -> int:
     embedder = AdaptiveEmbeddingProvider(provider="mock")
     if args.db_url:
         store = create_legal_store(args.db_url)
-        engine = IncrementalSyncEngine(
-            store=store,
-            embedder=embedder,
-            state_path=args.state_file,
-        )
-        report = engine.sync(docs, dry_run=args.dry_run)
-    else:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            store = SQLiteLegalStore(Path(tmp_dir) / "fixture_corpus.db")
+        try:
             engine = IncrementalSyncEngine(
                 store=store,
                 embedder=embedder,
                 state_path=args.state_file,
             )
             report = engine.sync(docs, dry_run=args.dry_run)
+        finally:
+            if hasattr(store, "close"):
+                store.close()
+    else:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SQLiteLegalStore(Path(tmp_dir) / "fixture_corpus.db")
+            try:
+                engine = IncrementalSyncEngine(
+                    store=store,
+                    embedder=embedder,
+                    state_path=args.state_file,
+                )
+                report = engine.sync(docs, dry_run=args.dry_run)
+            finally:
+                if hasattr(store, "close"):
+                    store.close()
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -217,6 +254,9 @@ def run_fixture_sync(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env", override=False)
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -232,54 +272,112 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.fixtures:
         return run_fixture_sync(args)
 
-    # Safety guard: refuse paid OpenRouter bulk sync unless --dry-run or --approve-paid-bulk is passed
+    effective_top_n = args.top_n if args.top_n is not None else (100 if args.live_pilot else None)
+    if args.approve_pilot_budget is not None:
+        if args.approve_pilot_budget <= 0:
+            print("REFUSED: --approve-pilot-budget must be positive.")
+            return 2
+        if args.approve_pilot_budget > args.max_budget_usd:
+            print(
+                f"REFUSED: --approve-pilot-budget (${args.approve_pilot_budget:.4f}) "
+                f"exceeds --max-budget-usd (${args.max_budget_usd:.4f})."
+            )
+            return 2
+        if effective_top_n is None:
+            effective_top_n = 100
+        if effective_top_n > 100 and not args.approve_paid_bulk:
+            print("REFUSED: --approve-pilot-budget only covers --top-n <= 100; pass --approve-paid-bulk for larger runs.")
+            return 2
+
+    pilot_approved = (
+        args.approve_pilot_budget is not None
+        and effective_top_n is not None
+        and effective_top_n <= 100
+    )
+    is_approved = bool(args.approve_paid_bulk or pilot_approved)
+
+    # Safety guard: refuse paid OpenRouter bulk sync unless --dry-run, --approve-paid-bulk,
+    # or a valid Top-100 --approve-pilot-budget (<= --max-budget-usd) is passed.
     embedder = AdaptiveEmbeddingProvider(provider="mock" if args.dry_run else None)
-    if not args.dry_run and embedder.active_mode == "openrouter" and not args.approve_paid_bulk:
-        estimate = estimate_bulk_indexing_cost(num_acts=args.num_acts)
+    if (
+        not args.dry_run
+        and embedder.active_mode == "openrouter"
+        and not is_approved
+        and (args.cron or effective_top_n is None or effective_top_n > 10)
+    ):
+        est_acts = effective_top_n if effective_top_n is not None else args.num_acts
+        estimate = estimate_bulk_indexing_cost(num_acts=est_acts)
         payload = {
             "status": "refused_paid_bulk",
-            "reason": "Paid OpenRouter bulk execution requires explicit --approve-paid-bulk flag.",
+            "reason": (
+                "Paid OpenRouter bulk execution (>10 acts) requires explicit "
+                "--approve-paid-bulk or --approve-pilot-budget (for --top-n <= 100)."
+            ),
             "cron_mode": bool(args.cron),
             "cost_estimate": estimate,
         }
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            print("REFUSED: Paid OpenRouter bulk run blocked without --approve-paid-bulk.")
+            print("REFUSED: Paid OpenRouter bulk run blocked without --approve-paid-bulk or --approve-pilot-budget.")
             print(estimate["approval_message"])
         return 2
 
-    if args.cron and not args.dry_run and not args.approve_paid_bulk:
+    if args.cron and not args.dry_run and not is_approved:
         estimate = estimate_bulk_indexing_cost(num_acts=args.num_acts)
         print("REFUSED: --cron bulk run requires --dry-run, --fixtures, or --approve-paid-bulk.")
         print(estimate["approval_message"])
         return 2
 
     crawler = LegalinfoCrawler()
-    entries = crawler.discover_catalog(max_pages_per_type=args.max_pages)
-    docs = [crawler.fetch_and_clean_act(entry) for entry in entries]
+    entries = crawler.discover_catalog(
+        max_pages=args.max_pages,
+        category_id=args.category_id,
+        max_entries=effective_top_n,
+    )
+    if effective_top_n is not None:
+        entries = entries[:effective_top_n]
+    docs: list[CrawledActDocument] = []
+    fetch_errors: list[str] = []
+    for entry in entries:
+        try:
+            docs.append(crawler.fetch_and_clean_act(entry))
+        except Exception as exc:
+            fetch_errors.append(f"{entry.law_id}: {exc}")
 
     store = None if args.dry_run else create_legal_store(args.db_url)
-    engine = IncrementalSyncEngine(
-        store=store,
-        embedder=embedder,
-        state_path=args.state_file,
-    )
-    report = engine.sync(
-        docs,
-        dry_run=args.dry_run,
-        approve_paid_bulk=args.approve_paid_bulk,
-    )
+    try:
+        engine = IncrementalSyncEngine(
+            store=store,
+            embedder=embedder,
+            state_path=args.state_file,
+        )
+        report = engine.sync(
+            docs,
+            dry_run=args.dry_run,
+            approve_paid_bulk=args.approve_paid_bulk,
+            max_budget_usd=args.max_budget_usd,
+            approve_pilot_budget=args.approve_pilot_budget,
+        )
+    finally:
+        if store is not None and hasattr(store, "close"):
+            store.close()
 
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        payload = report.to_dict()
+        payload["fetch_errors"] = fetch_errors
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
+        synced_count = report.inserted + report.updated
         print(
-            f"[SYNC] checked={report.total_checked} inserted={report.inserted} "
-            f"updated={report.updated} skipped={report.skipped_unchanged} "
-            f"repealed={report.repealed} errors={report.errors}"
+            f"[SYNC] checked={report.total_checked} synced={synced_count} "
+            f"(inserted={report.inserted}, updated={report.updated}) "
+            f"skipped={report.skipped_unchanged} repealed={report.repealed} "
+            f"failed={report.errors + len(fetch_errors)} total_provisions={report.total_provisions} "
+            f"estimated_tokens={report.estimated_tokens} "
+            f"estimated_cost_usd=${report.estimated_cost_usd:.6f}"
         )
-    return 0 if report.errors == 0 else 1
+    return 0 if (report.errors == 0 and len(fetch_errors) == 0) else 1
 
 
 if __name__ == "__main__":

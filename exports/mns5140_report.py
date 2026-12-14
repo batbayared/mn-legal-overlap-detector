@@ -27,6 +27,7 @@ from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, resolve_verified_legalinf
 
 # Usable content width for A4 (210mm) with MNS 5140-2021 margins (left 30mm, right 15mm)
 CONTENT_WIDTH_MM = 165.0
+DEFAULT_ORG_NAME = "Хууль зүйн дүгнэлтийн төсөл (Урьдчилсан AI шинжилгээ)"
 
 REGULAR_FONT_CANDIDATES = (
     "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -71,7 +72,11 @@ def _resolve_finding_url(item: dict[str, Any], title_key: str = "matched_act_tit
     )
 
 
-def _extract_report_context(audit_report: dict[str, Any], org_name: str) -> dict[str, Any]:
+def _extract_report_context(
+    audit_report: dict[str, Any],
+    org_name: str = DEFAULT_ORG_NAME,
+    registration_no: str = "",
+) -> dict[str, Any]:
     findings = list(audit_report.get("findings") or [])
     gaps = list(audit_report.get("gaps") or [])
     kg_insights = list(audit_report.get("kg_insights") or [])
@@ -83,8 +88,14 @@ def _extract_report_context(audit_report: dict[str, Any], org_name: str) -> dict
     med_cnt = int(summary.get("medium_severity", sum(1 for f in findings if f.get("severity") == "MEDIUM")))
     low_cnt = int(summary.get("low_severity", sum(1 for f in findings if f.get("severity") == "LOW")))
 
+    explicit_org = str(audit_report.get("org_name") or "").strip()
+    if org_name and org_name != DEFAULT_ORG_NAME:
+        resolved_org = org_name.strip()
+    else:
+        resolved_org = explicit_org or (org_name.strip() if org_name else "") or DEFAULT_ORG_NAME
+
     report_date = _format_mn_date(audit_report.get("report_date"))
-    reg_no = str(audit_report.get("registration_no") or f"ХЗД-{datetime.now():%Y}/01").strip()
+    reg_no = str(audit_report.get("registration_no") or registration_no or "").strip()
     draft_title = str(audit_report.get("draft_title") or "Хуулийн төсөл").strip()
     filename = str(audit_report.get("filename") or "draft.docx").strip()
     disclaimer = str(audit_report.get("disclaimer") or PRELIMINARY_DISCLAIMER_MN).strip()
@@ -111,7 +122,7 @@ def _extract_report_context(audit_report: dict[str, Any], org_name: str) -> dict
     ]
 
     return {
-        "org_name": org_name,
+        "org_name": resolved_org,
         "report_date": report_date,
         "reg_no": reg_no,
         "draft_title": draft_title,
@@ -207,10 +218,11 @@ def _write_cell_text(
 
 def generate_mns5140_docx(
     audit_report: dict[str, Any],
-    org_name: str = "Улсын Их Хурлын Тамгын газар",
+    org_name: str = DEFAULT_ORG_NAME,
+    registration_no: str = "",
 ) -> bytes:
     """Generate an MNS 5140-2021 compliant official DOCX legislative audit report."""
-    ctx = _extract_report_context(audit_report, org_name=org_name)
+    ctx = _extract_report_context(audit_report, org_name=org_name, registration_no=registration_no)
 
     doc = Document()
     section = doc.sections[0]
@@ -250,7 +262,8 @@ def generate_mns5140_docx(
     meta_tbl.columns[1].width = Mm(80)
     _write_cell_text(meta_tbl.cell(0, 0), ctx["report_date"], size_pt=11, bold_label=False)
     right_cell = meta_tbl.cell(0, 1)
-    _write_cell_text(right_cell, f"Бүртгэлийн дугаар: {ctx['reg_no']}", size_pt=11, bold_label=True)
+    reg_text = f"Бүртгэлийн №: {ctx['reg_no']}" if ctx["reg_no"] else "Бүртгэлийн №: ____"
+    _write_cell_text(right_cell, reg_text, size_pt=11, bold_label=True)
     right_cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
 
     _add_mn_paragraph(
@@ -488,6 +501,14 @@ def _ensure_cyrillic_pdf_fonts() -> tuple[str, str]:
         else:
             pdfmetrics.registerFont(TTFont(bold_name, bold_path))
 
+    pdfmetrics.registerFontFamily(
+        "MNCyrillic",
+        normal="MNCyrillic",
+        bold="MNCyrillicBold",
+        italic="MNCyrillic",
+        boldItalic="MNCyrillicBold",
+    )
+
     _REGISTERED_PDF_FONTS = (reg_name, bold_name)
     return _REGISTERED_PDF_FONTS
 
@@ -498,10 +519,11 @@ def _esc(val: Any) -> str:
 
 def generate_mns5140_pdf(
     audit_report: dict[str, Any],
-    org_name: str = "Улсын Их Хурлын Тамгын газар",
+    org_name: str = DEFAULT_ORG_NAME,
+    registration_no: str = "",
 ) -> bytes:
     """Generate a Unicode-Cyrillic ReportLab PDF compliant with MNS 5140-2021."""
-    ctx = _extract_report_context(audit_report, org_name=org_name)
+    ctx = _extract_report_context(audit_report, org_name=org_name, registration_no=registration_no)
     font_reg, font_bold = _ensure_cyrillic_pdf_fonts()
 
     buf = io.BytesIO()
@@ -570,11 +592,12 @@ def generate_mns5140_pdf(
         Paragraph(_esc(ctx["org_name"].upper()), style_org),
     ]
 
+    reg_html = f"<b>Бүртгэлийн №:</b> {_esc(ctx['reg_no'])}" if ctx["reg_no"] else "<b>Бүртгэлийн №:</b> ____"
     meta_tbl = Table(
         [
             [
                 Paragraph(_esc(ctx["report_date"]), style_small),
-                Paragraph(f"<b>Бүртгэлийн дугаар:</b> {_esc(ctx['reg_no'])}", style_small),
+                Paragraph(reg_html, style_small),
             ]
         ],
         colWidths=[85 * mm, 80 * mm],

@@ -84,12 +84,13 @@ def _build_comment_element(
     author: str,
     iso_date: str,
     finding: dict[str, Any],
+    unmatched_reason: Optional[str] = None,
 ) -> etree._Element:
     sev = str(finding.get("severity") or "MEDIUM")
     otype = str(finding.get("overlap_type") or "OVERLAP")
-    m_act = str(finding.get("matched_act_title") or "-")
+    m_act = str(finding.get("matched_act_title") or finding.get("matched_law") or "-")
     m_code = str(finding.get("matched_provision_code") or "-")
-    d_raw = str(finding.get("draft_raw_text") or "-")
+    d_raw = str(finding.get("draft_raw_text") or finding.get("draft_text") or finding.get("draft_clause") or "-")
     m_raw = str(finding.get("matched_raw_text") or "-")
     reasoning = str(finding.get("legal_reasoning") or "-")
     suggested = str(finding.get("suggested_draft_revision") or "-")
@@ -107,13 +108,19 @@ def _build_comment_element(
 
     lines = [
         f"[{sev}] {otype} — {m_act} ({m_code})",
-        f"Төслийн эх бичвэр: {d_raw}",
-        f"Хүчин төгөлдөр эх бичвэр: {m_raw}",
-        f"Хууль зүйн үндэслэл: {reasoning}",
-        f"Санал болгож буй найруулга: {suggested}",
-        f"Эх сурвалж (legalinfo.mn): {verified_url}",
-        PRELIMINARY_DISCLAIMER_MN,
     ]
+    if unmatched_reason:
+        lines.append(unmatched_reason)
+    lines.extend(
+        [
+            f"Төслийн эх бичвэр: {d_raw}",
+            f"Хүчин төгөлдөр эх бичвэр: {m_raw}",
+            f"Хууль зүйн үндэслэл: {reasoning}",
+            f"Санал болгож буй найруулга: {suggested}",
+            f"Эх сурвалж (legalinfo.mn): {verified_url}",
+            PRELIMINARY_DISCLAIMER_MN,
+        ]
+    )
     for line in lines:
         p = etree.SubElement(comment, f"{W}p")
         r = etree.SubElement(p, f"{W}r")
@@ -245,6 +252,87 @@ def _ensure_comments_relationship(rels_bytes: bytes, parser: etree.XMLParser) ->
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
+def _insert_into_body(body: etree._Element, elem: etree._Element) -> None:
+    """Append an element to <w:body> right before <w:sectPr> if present."""
+    sect_pr = body.find(f"{W}sectPr")
+    if sect_pr is not None:
+        body.insert(list(body).index(sect_pr), elem)
+    else:
+        body.append(elem)
+
+
+def _append_unmatched_section(
+    body: etree._Element,
+    comments_root: etree._Element,
+    unmatched_findings: list[dict[str, Any]],
+    next_cid: int,
+    author: str,
+    iso_date: str,
+) -> int:
+    """Append a non-destructive appendix section for findings that could not be matched to any paragraph."""
+    heading_p = etree.Element(f"{W}p")
+    p_pr = etree.SubElement(heading_p, f"{W}pPr")
+    spacing = etree.SubElement(p_pr, f"{W}spacing")
+    spacing.set(f"{W}before", "240")
+    spacing.set(f"{W}after", "120")
+    heading_r = etree.SubElement(heading_p, f"{W}r")
+    r_pr = etree.SubElement(heading_r, f"{W}rPr")
+    etree.SubElement(r_pr, f"{W}b")
+    heading_t = etree.SubElement(heading_r, f"{W}t")
+    heading_t.set(XML_SPACE, "preserve")
+    heading_t.text = "Шууд холбох боломжгүй / Хавсралт санал"
+    _insert_into_body(body, heading_p)
+
+    for finding in unmatched_findings:
+        cid = next_cid
+        next_cid += 1
+        comment_el = _build_comment_element(
+            comment_id=cid,
+            author=author,
+            iso_date=iso_date,
+            finding=finding,
+            unmatched_reason=(
+                "Шалтгаан: Энэхүү заалтыг эх баримт бичгийн догол мөртэй шууд тааруулах "
+                "боломжгүй байсан тул хавсралт санал хэлбэрээр оруулав."
+            ),
+        )
+        comments_root.append(comment_el)
+
+        sev = str(finding.get("severity") or "MEDIUM")
+        draft_clause = str(finding.get("draft_provision_code") or finding.get("draft_clause") or "").strip()
+        draft_text = str(finding.get("draft_raw_text") or finding.get("draft_text") or "").strip()
+        matched_law = str(finding.get("matched_act_title") or finding.get("matched_law") or "-").strip()
+
+        if draft_clause and draft_text and not draft_text.startswith(draft_clause):
+            line_text = f"[{sev}] {draft_clause} — {draft_text} (Холбогдох хууль: {matched_law})"
+        elif draft_text:
+            line_text = f"[{sev}] {draft_text} (Холбогдох хууль: {matched_law})"
+        elif draft_clause:
+            line_text = f"[{sev}] {draft_clause} (Холбогдох хууль: {matched_law})"
+        else:
+            line_text = f"[{sev}] Холбогдох хууль: {matched_law}"
+
+        p = etree.Element(f"{W}p")
+        c_start = etree.SubElement(p, f"{W}commentRangeStart")
+        c_start.set(f"{W}id", str(cid))
+
+        r = etree.SubElement(p, f"{W}r")
+        t = etree.SubElement(r, f"{W}t")
+        t.set(XML_SPACE, "preserve")
+        t.text = line_text
+
+        c_end = etree.SubElement(p, f"{W}commentRangeEnd")
+        c_end.set(f"{W}id", str(cid))
+
+        ref_run = etree.SubElement(p, f"{W}r")
+        ref_el = etree.SubElement(ref_run, f"{W}commentReference")
+        ref_el.set(f"{W}id", str(cid))
+
+        _insert_into_body(body, p)
+
+    return next_cid
+
+
 def generate_redline_docx(
     original_docx: bytes,
     findings: list[dict[str, Any]],
@@ -282,26 +370,15 @@ def generate_redline_docx(
     ]
     non_empty_paras = [(p, txt) for p, txt in body_paragraphs if txt]
 
-    # Ensure at least one paragraph exists to attach unmatched findings if needed
-    if not non_empty_paras:
-        fallback_p = etree.Element(f"{W}p")
-        r = etree.SubElement(fallback_p, f"{W}r")
-        t = etree.SubElement(r, f"{W}t")
-        t.text = "Хуулийн төслийн хяналтын тэмдэглэл"
-        sect_pr = body.find(f"{W}sectPr")
-        if sect_pr is not None:
-            body.insert(list(body).index(sect_pr), fallback_p)
-        else:
-            body.append(fallback_p)
-        body_paragraphs.append((fallback_p, t.text))
-        non_empty_paras.append((fallback_p, t.text))
-
     rev_id = 100
     redlined_paras: set[int] = set()
+    unmatched_findings: list[dict[str, Any]] = []
 
     for finding in findings:
         matched_p = _find_matching_paragraph(non_empty_paras, finding)
-        target_p = matched_p if matched_p is not None else non_empty_paras[-1][0]
+        if matched_p is None:
+            unmatched_findings.append(finding)
+            continue
 
         cid = next_cid
         next_cid += 1
@@ -313,9 +390,9 @@ def generate_redline_docx(
         )
         comments_root.append(comment_el)
 
-        p_key = id(target_p)
+        p_key = id(matched_p)
         rev_id = _apply_redline_to_paragraph(
-            p_elem=target_p,
+            p_elem=matched_p,
             comment_id=cid,
             rev_id_start=rev_id,
             author=author,
@@ -324,6 +401,16 @@ def generate_redline_docx(
             already_redlined=(p_key in redlined_paras),
         )
         redlined_paras.add(p_key)
+
+    if unmatched_findings:
+        next_cid = _append_unmatched_section(
+            body=body,
+            comments_root=comments_root,
+            unmatched_findings=unmatched_findings,
+            next_cid=next_cid,
+            author=author,
+            iso_date=iso_date,
+        )
 
     entries["word/document.xml"] = etree.tostring(
         doc_root, xml_declaration=True, encoding="UTF-8", standalone=True

@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 import numpy as np
@@ -294,6 +294,7 @@ class ParsedActResult:
     definitions: list[ParsedDefinition] = field(default_factory=list)
     entities: list[KGEntity] = field(default_factory=list)
     edges: list[KGEdge] = field(default_factory=list)
+    amendments: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -622,6 +623,14 @@ class MongolianLegalParser:
                 provisions.append(prov)
                 last_prov = prov
 
+        extract_organs_fn: Optional[Callable[[str], list[str]]] = None
+        try:
+            from ai.kg_analyzer import extract_organs_from_text
+
+            extract_organs_fn = extract_organs_from_text
+        except Exception:
+            extract_organs_fn = None
+
         # Post-pass: extract statutory definitions & KG entities/edges
         for prov in provisions:
             def_match = DEFINITION_RE.search(prov.raw_text)
@@ -640,18 +649,22 @@ class MongolianLegalParser:
                         )
                     )
 
-            for organ_name, organ_re in STATE_ORGAN_PATTERNS:
-                if organ_re.search(prov.raw_text):
-                    ent = get_or_create_entity(organ_name, "STATE_ORGAN")
-                    edges.append(
-                        KGEdge(
-                            id=str(uuid.uuid4()),
-                            source_entity_id=act_entity.id,
-                            target_entity_id=ent.id,
-                            relation_type="ASSIGNS_MANDATE_TO",
-                            provision_id=prov.id,
-                        )
+            matched_organs = (
+                extract_organs_fn(prov.raw_text)
+                if extract_organs_fn is not None
+                else [name for name, pat in STATE_ORGAN_PATTERNS if pat.search(prov.raw_text)]
+            )
+            for organ_name in matched_organs:
+                ent = get_or_create_entity(organ_name, "STATE_ORGAN")
+                edges.append(
+                    KGEdge(
+                        id=str(uuid.uuid4()),
+                        source_entity_id=act_entity.id,
+                        target_entity_id=ent.id,
+                        relation_type="ASSIGNS_MANDATE_TO",
+                        provision_id=prov.id,
                     )
+                )
 
             for ref_match in LAW_REF_RE.findall(prov.raw_text):
                 ref_name = re.sub(r"\s+", " ", ref_match).strip()
@@ -829,6 +842,10 @@ class SQLiteLegalStore:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._audit_runs: dict[str, dict[str, Any]] = {}
+        self._revoked_tokens: dict[str, str] = {}
+        self._users: dict[str, dict[str, Any]] = {}
+        self._finding_reviews: dict[str, dict[str, Any]] = {}
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -860,20 +877,220 @@ class SQLiteLegalStore:
             "saved_findings": findings,
         }
 
-    def list_acts(self) -> list[dict[str, Any]]:
+    def list_acts(self, include_drafts: bool = False) -> list[dict[str, Any]]:
         self.init_schema()
+        where_clause = "" if include_drafts else "WHERE a.is_draft = 0"
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT a.id, a.title, a.act_type, a.source_url, a.law_id, a.adopted_date,
                        a.is_draft, a.created_at,
                        (SELECT COUNT(*) FROM legal_provisions p WHERE p.act_id = a.id) AS provision_count,
                        (SELECT COUNT(*) FROM legal_definitions d WHERE d.act_id = a.id) AS definition_count
                 FROM legal_acts a
+                {where_clause}
                 ORDER BY a.is_draft ASC, a.created_at DESC
                 """
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_kg_graph_for_active_acts(self) -> list[dict[str, Any]]:
+        """Return active non-draft acts with persisted KG entities and edges."""
+        self.init_schema()
+        with self._connect() as conn:
+            act_rows = conn.execute(
+                """
+                SELECT id, title, source_url, law_id
+                FROM legal_acts
+                WHERE is_draft = 0
+                ORDER BY created_at DESC
+                """
+            ).fetchall()
+            if not act_rows:
+                return []
+            ent_rows = conn.execute("SELECT id, act_id, name, normalized_name, entity_type FROM kg_entities").fetchall()
+            edge_rows = conn.execute(
+                """
+                SELECT e.act_id, e.source_entity_id, e.target_entity_id, e.relation_type, e.provision_id,
+                       se.name AS source_name, te.name AS target_name,
+                       p.provision_code, p.raw_text AS provision_text
+                FROM kg_edges e
+                LEFT JOIN kg_entities se ON e.source_entity_id = se.id
+                LEFT JOIN kg_entities te ON e.target_entity_id = te.id
+                LEFT JOIN legal_provisions p ON e.provision_id = p.id
+                """
+            ).fetchall()
+        ents_by_act: dict[str, list[dict[str, Any]]] = {}
+        for er in ent_rows:
+            ents_by_act.setdefault(er["act_id"], []).append(dict(er))
+        edges_by_act: dict[str, list[dict[str, Any]]] = {}
+        for ed in edge_rows:
+            edges_by_act.setdefault(ed["act_id"], []).append(dict(ed))
+        results: list[dict[str, Any]] = []
+        for act in act_rows:
+            aid = act["id"]
+            results.append(
+                {
+                    "id": aid,
+                    "title": act["title"],
+                    "source_url": act["source_url"],
+                    "law_id": act["law_id"],
+                    "is_draft": False,
+                    "entities": ents_by_act.get(aid, []),
+                    "edges": edges_by_act.get(aid, []),
+                }
+            )
+        return results
+
+    def save_audit_run(
+        self,
+        audit_id: str,
+        draft_title: str,
+        report_json: dict[str, Any],
+        summary_json: dict[str, Any],
+        total_provisions: int,
+        source_format: str = "docx",
+        user_id: Optional[str] = None,
+        username: Optional[str] = None,
+        retention_days: int = 90,
+    ) -> str:
+        now = datetime.now(timezone.utc)
+        rec = {
+            "audit_id": audit_id,
+            "user_id": user_id,
+            "username": username,
+            "draft_title": draft_title,
+            "filename": report_json.get("filename", ""),
+            "source_format": source_format,
+            "total_provisions": int(total_provisions),
+            "summary": summary_json,
+            "report_json": report_json,
+            "created_at": now.isoformat(),
+        }
+        self._audit_runs[audit_id] = rec
+        return audit_id
+
+    def list_audit_runs(
+        self,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        rows = list(self._audit_runs.values())
+        if not is_admin and user_id is not None:
+            rows = [r for r in rows if r.get("user_id") == user_id]
+        rows.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+        return [
+            {
+                "audit_id": r["audit_id"],
+                "user_id": r["user_id"],
+                "username": r["username"],
+                "draft_title": r["draft_title"],
+                "filename": r["filename"],
+                "summary": r["summary"],
+                "created_at": r["created_at"],
+            }
+            for r in rows[:limit]
+        ]
+
+    def get_audit_run(self, audit_id: str) -> Optional[dict[str, Any]]:
+        return self._audit_runs.get(audit_id)
+
+    def delete_audit_run(self, audit_id: str, user_id: Optional[str] = None, is_admin: bool = False) -> bool:
+        rec = self._audit_runs.get(audit_id)
+        if rec is None:
+            return False
+        if not is_admin and user_id is not None and rec.get("user_id") != user_id:
+            return False
+        del self._audit_runs[audit_id]
+        return True
+
+    def count_user_audits_today(self, user_id: str) -> int:
+        today = datetime.now(timezone.utc).date().isoformat()
+        return sum(
+            1
+            for r in self._audit_runs.values()
+            if r.get("user_id") == user_id and str(r.get("created_at", "")).startswith(today)
+        )
+
+    def update_finding_review(
+        self,
+        finding_id: str,
+        review_status: str,
+        review_note: str = "",
+    ) -> Optional[dict[str, Any]]:
+        rec = {
+            "id": finding_id,
+            "review_status": review_status,
+            "review_note": review_note,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._finding_reviews[finding_id] = rec
+        return rec
+
+    def revoke_token(self, jti: str, user_id: Optional[str], expires_at: datetime) -> None:
+        self._revoked_tokens[jti] = expires_at.isoformat()
+
+    def is_token_revoked(self, jti: str) -> bool:
+        return jti in self._revoked_tokens
+
+    def upsert_user(
+        self,
+        username: str,
+        hashed_password: str,
+        role: str = "reader",
+        email: Optional[str] = None,
+        daily_quota: int = 50,
+        is_active: bool = True,
+    ) -> dict[str, Any]:
+        norm_role = "reader" if role == "viewer" else role
+        existing = self._users.get(username)
+        uid = existing["id"] if existing else str(uuid.uuid4())
+        user_rec = {
+            "id": uid,
+            "username": username,
+            "email": email,
+            "hashed_password": hashed_password,
+            "role": norm_role,
+            "daily_quota": int(daily_quota),
+            "is_active": bool(is_active),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._users[username] = user_rec
+        return {k: v for k, v in user_rec.items() if k != "hashed_password"}
+
+    def get_user_by_username(self, username: str) -> Optional[dict[str, Any]]:
+        return self._users.get(username)
+
+    def list_users(self) -> list[dict[str, Any]]:
+        return [{k: v for k, v in u.items() if k != "hashed_password"} for u in self._users.values()]
+
+    def get_user_by_id(self, user_id: str) -> Optional[dict[str, Any]]:
+        for u in self._users.values():
+            if u["id"] == user_id:
+                return {k: v for k, v in u.items() if k != "hashed_password"}
+        return None
+
+    def update_user(
+        self,
+        user_id: str,
+        role: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        daily_quota: Optional[int] = None,
+        hashed_password: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        for u in self._users.values():
+            if u["id"] == user_id:
+                if role is not None:
+                    u["role"] = "reader" if role == "viewer" else role
+                if is_active is not None:
+                    u["is_active"] = bool(is_active)
+                if daily_quota is not None:
+                    u["daily_quota"] = int(daily_quota)
+                if hashed_password is not None:
+                    u["hashed_password"] = hashed_password
+                return {k: v for k, v in u.items() if k != "hashed_password"}
+        return None
 
     def upsert_act(
         self,
@@ -997,28 +1214,50 @@ class SQLiteLegalStore:
         draft_definitions: list[ParsedDefinition],
         threshold: float = 0.62,
         top_k: int = 3,
+        exclude_law_id: Optional[str] = None,
     ) -> list[CandidateOverlap]:
         """Retrieve candidate overlapping active provisions using cosine + lexical + term matching."""
         self.init_schema()
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT p.id, p.act_id, a.title AS act_title, p.provision_code,
-                       p.article_title, p.raw_text, p.contextual_text, p.embedding
-                FROM legal_provisions p
-                JOIN legal_acts a ON p.act_id = a.id
-                WHERE a.is_draft = 0 AND p.embedding IS NOT NULL
-                """
-            ).fetchall()
+            if exclude_law_id:
+                rows = conn.execute(
+                    """
+                    SELECT p.id, p.act_id, a.title AS act_title, p.provision_code,
+                           p.article_title, p.raw_text, p.contextual_text, p.embedding
+                    FROM legal_provisions p
+                    JOIN legal_acts a ON p.act_id = a.id
+                    WHERE a.is_draft = 0 AND p.embedding IS NOT NULL AND (a.law_id IS NULL OR a.law_id != ?)
+                    """,
+                    (exclude_law_id,),
+                ).fetchall()
+                def_rows = conn.execute(
+                    """
+                    SELECT d.provision_id, d.term, d.normalized_term
+                    FROM legal_definitions d
+                    JOIN legal_acts a ON d.act_id = a.id
+                    WHERE a.is_draft = 0 AND (a.law_id IS NULL OR a.law_id != ?)
+                    """,
+                    (exclude_law_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT p.id, p.act_id, a.title AS act_title, p.provision_code,
+                           p.article_title, p.raw_text, p.contextual_text, p.embedding
+                    FROM legal_provisions p
+                    JOIN legal_acts a ON p.act_id = a.id
+                    WHERE a.is_draft = 0 AND p.embedding IS NOT NULL
+                    """
+                ).fetchall()
 
-            def_rows = conn.execute(
-                """
-                SELECT d.provision_id, d.term, d.normalized_term
-                FROM legal_definitions d
-                JOIN legal_acts a ON d.act_id = a.id
-                WHERE a.is_draft = 0
-                """
-            ).fetchall()
+                def_rows = conn.execute(
+                    """
+                    SELECT d.provision_id, d.term, d.normalized_term
+                    FROM legal_definitions d
+                    JOIN legal_acts a ON d.act_id = a.id
+                    WHERE a.is_draft = 0
+                    """
+                ).fetchall()
 
         if not rows:
             return []

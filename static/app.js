@@ -14,9 +14,9 @@
 
   const GAP_TYPE_LABELS = {
     MISSING_LIABILITY: "Хариуцлагын заалт дутуу",
-    MISSING_IMPLEMENTING_ORGAN: "Хэрэгжүүлэгч байгууллага тодорхойгүй",
-    MISSING_RULEMAKING_DELEGATION: "Журам батлах эрх хэмжээ дутуу",
-    MISSING_EFFECTIVE_OR_TRANSITIONAL: "Дагаж мөрдөх / шилжилтийн зохицуулалт дутуу",
+    MISSING_IMPLEMENTING_AGENCY: "Хэрэгжүүлэгч байгууллага тодорхойгүй",
+    MISSING_RULEMAKING_AUTHORITY: "Журам батлах эрх хэмжээ дутуу",
+    MISSING_TRANSITIONAL_EFFECTIVE: "Дагаж мөрдөх / шилжилтийн зохицуулалт дутуу",
     MISSING_COMPANION_AMENDMENT: "Дагалдах хуулийн төсөл дутуу"
   };
 
@@ -27,10 +27,23 @@
   };
 
   const ROLE_LABELS = {
-    admin: "Admin",
+    admin: "Админ",
+    lawyer: "Хуульч-Шинжээч",
     analyst: "Хуульч-Шинжээч",
+    reader: "Уншигч",
     viewer: "Уншигч"
   };
+
+  function normalizeRole(role) {
+    const raw = String(role || "reader").toLowerCase();
+    if (raw === "viewer") return "reader";
+    if (raw === "analyst") return "lawyer";
+    return raw;
+  }
+
+  function isAdminUser() {
+    return Boolean(currentUser && normalizeRole(currentUser.role) === "admin");
+  }
 
   const MN_SUFFIXES = [
     "уудыг", "үүдийг", "уудын", "үүдийн", "уудад", "үүдэд",
@@ -217,9 +230,10 @@
   }
 
   function updateAuthUI() {
+    const adminUsersCard = document.getElementById("admin-users-card");
     if (currentUser) {
-      const roleKey = String(currentUser.role || "viewer").toLowerCase();
-      const roleLabel = ROLE_LABELS[roleKey] || currentUser.role || "Хэрэглэгч";
+      const roleKey = normalizeRole(currentUser.role);
+      const roleLabel = ROLE_LABELS[roleKey] || ROLE_LABELS[String(currentUser.role || "").toLowerCase()] || currentUser.role || "Хэрэглэгч";
       authUserBadge.textContent = `👤 ${currentUser.username} • ${roleLabel}`;
       openLoginBtn.style.display = "none";
       logoutBtn.style.display = "inline-flex";
@@ -227,6 +241,9 @@
       authUserBadge.textContent = "👤 Уншигч / Зочин";
       openLoginBtn.style.display = "inline-flex";
       logoutBtn.style.display = "none";
+    }
+    if (adminUsersCard) {
+      adminUsersCard.style.display = isAdminUser() ? "block" : "none";
     }
   }
 
@@ -301,7 +318,14 @@
     showToast("ДАН (DAN.gov.mn) OAuth2 нэгдсэн танилт нь төрийн орчинд тохируулагдана.");
   });
 
-  logoutBtn.addEventListener("click", () => {
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      if (getToken()) {
+        await apiFetch("/api/v1/auth/logout", { method: "POST" });
+      }
+    } catch {
+      // Clear local token even if server-side revocation fails
+    }
     setToken("");
     currentUser = null;
     updateAuthUI();
@@ -331,13 +355,16 @@
         throw new Error("Токен буцаагдсангүй");
       }
       setToken(data.access_token);
-      currentUser = data.user || { username, role: "viewer" };
+      currentUser = data.user || { username, role: "reader" };
       updateAuthUI();
       closeLoginModal();
       loginForm.reset();
       showToast(`Тавтай морил, ${currentUser.username}`);
       loadAuditLogs();
       loadHistory();
+      if (isAdminUser()) {
+        loadAdminUsers();
+      }
     } catch (err) {
       loginErrorBox.textContent = err.message;
       loginErrorBox.style.display = "block";
@@ -363,6 +390,9 @@
       } else if (target === "admin") {
         loadLaws();
         loadAuditLogs();
+        if (isAdminUser()) {
+          loadAdminUsers();
+        }
       }
     });
   });
@@ -545,6 +575,7 @@
         }
         form.append("threshold", threshold);
         form.append("use_llm", useLlm ? "true" : "false");
+        form.append("use_celery", "true");
         form.append("top_k", "2");
         if (sector) form.append("sector", sector);
 
@@ -570,6 +601,7 @@
         form.append("file", selectedFile);
         form.append("threshold", threshold);
         form.append("use_llm", useLlm ? "true" : "false");
+        form.append("use_celery", "true");
         form.append("top_k", "2");
         if (sector) form.append("sector", sector);
 
@@ -652,6 +684,26 @@
     document.getElementById("chip-zzs").textContent = zzs.length;
 
     document.getElementById("draft-title-label").textContent = report.draft_title ? `Төсөл: ${report.draft_title}` : "";
+
+    const warningBanner = document.getElementById("llm-warning-banner");
+    if (warningBanner) {
+      const warnings = Array.isArray(report.llm_warnings) ? report.llm_warnings.filter(Boolean) : [];
+      const isHeuristic = report.audit_engine === "heuristic_fallback";
+      if (warnings.length > 0 || isHeuristic) {
+        const lines = [];
+        if (isHeuristic) {
+          lines.push("⚠️ AI шинжилгээний загвар ашиглах боломжгүй байсан тул эвристик (heuristic_fallback) горимоор урьдчилсан шалгалт хийгдлээ.");
+        }
+        for (const w of warnings) {
+          lines.push(`⚠️ ${escapeHtml(String(w))}`);
+        }
+        warningBanner.innerHTML = lines.map((line) => `<div>${line}</div>`).join("");
+        warningBanner.style.display = "flex";
+      } else {
+        warningBanner.style.display = "none";
+        warningBanner.innerHTML = "";
+      }
+    }
 
     renderFindings();
     renderGaps();
@@ -1038,11 +1090,20 @@
     if (!currentReport) return;
     const endpoint = format === "pdf" ? "/api/v1/exports/mns5140/pdf" : "/api/v1/exports/mns5140/docx";
     const defaultName = format === "pdf" ? "mns5140_audit_report.pdf" : "mns5140_audit_report.docx";
+    const orgInput = document.getElementById("export-org-name");
+    const regInput = document.getElementById("export-reg-no");
+    const payload = Object.assign({}, currentReport);
+    if (orgInput && orgInput.value.trim()) {
+      payload.org_name = orgInput.value.trim();
+    }
+    if (regInput && regInput.value.trim()) {
+      payload.registration_no = regInput.value.trim();
+    }
     try {
       const resp = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(currentReport)
+        body: JSON.stringify(payload)
       });
       if (!resp.ok) {
         throw new Error(await extractErrorMessage(resp, "Экспорт хийхэд алдаа гарлаа"));
@@ -1160,11 +1221,14 @@
                       <td>${escapeHtml(findingsCount)}</td>
                       <td>${escapeHtml(formatDateTime(item.created_at || item.updated_at))}</td>
                       <td>
-                        ${
-                          item.result_json
-                            ? `<button type="button" class="btn btn-secondary" data-open-history="${idx}">Тайлан нээх</button>`
-                            : `<span style="color:var(--text-muted); font-size:0.78rem;">Харьцуулалтад бэлэн</span>`
-                        }
+                        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                          ${
+                            item.result_json
+                              ? `<button type="button" class="btn btn-secondary" data-open-history="${idx}">Тайлан нээх</button>`
+                              : `<span style="color:var(--text-muted); font-size:0.78rem;">Харьцуулалтад бэлэн</span>`
+                          }
+                          <button type="button" class="btn btn-secondary btn-danger-outline" data-delete-history="${escapeHtml(id)}">🗑️ Устгах</button>
+                        </div>
                       </td>
                     </tr>
                   `;
@@ -1182,6 +1246,33 @@
             renderReport(item.result_json);
             document.querySelector('.nav-tab[data-tab="audit"]').click();
             showToast("Түүхийн тайлан ачааллаа");
+          }
+        });
+      });
+
+      listEl.querySelectorAll("[data-delete-history]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const auditId = btn.dataset.deleteHistory;
+          if (!auditId) return;
+          btn.disabled = true;
+          try {
+            const resp = await apiFetch(`/api/v1/audits/${encodeURIComponent(auditId)}`, {
+              method: "DELETE"
+            });
+            if (resp.status === 401) {
+              showToast("Устгахын тулд нэвтэрнэ үү");
+              openLoginModal();
+              return;
+            }
+            if (!resp.ok) {
+              throw new Error(await extractErrorMessage(resp, "Түүх устгаж чадсангүй"));
+            }
+            showToast("Шалгалтын түүх устгагдлаа");
+            await loadHistory();
+          } catch (err) {
+            showToast(`Алдаа: ${err.message}`);
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -1272,7 +1363,7 @@
 
     const params = new URLSearchParams();
     if (sector) params.set("sector", sector);
-    if (status) params.set("status", status);
+    if (status) params.set("status_filter", status);
     if (search) params.set("search", search);
     const qs = params.toString();
     const url = qs ? `/api/v1/laws?${qs}` : "/api/v1/laws";
@@ -1414,6 +1505,201 @@
   }
 
   document.getElementById("refresh-logs-btn").addEventListener("click", loadAuditLogs);
+
+  // ------------------------------------------------------------------
+  // Admin Users Management (admin only)
+  // ------------------------------------------------------------------
+  async function loadAdminUsers() {
+    const container = document.getElementById("admin-users-container");
+    if (!container) return;
+    if (!isAdminUser()) {
+      container.innerHTML = `<div class="empty-state">Зөвхөн Админ эрхтэй хэрэглэгч хандана.</div>`;
+      return;
+    }
+
+    try {
+      const resp = await apiFetch("/api/v1/admin/users");
+      if (resp.status === 401 || resp.status === 403) {
+        container.innerHTML = `<div class="empty-state">Хэрэглэгчдийн жагсаалт харахын тулд Админ эрхээр нэвтэрнэ үү.</div>`;
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(await extractErrorMessage(resp, "Хэрэглэгчдийг ачаалж чадсангүй"));
+      }
+      const data = await resp.json();
+      const users = Array.isArray(data) ? data : (Array.isArray(data.users) ? data.users : []);
+      if (users.length === 0) {
+        container.innerHTML = `<div class="empty-state">Бүртгэлтэй хэрэглэгч олдсонгүй.</div>`;
+        return;
+      }
+
+      container.innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Хэрэглэгч</th>
+              <th>И-мэйл</th>
+              <th>Эрх (Role)</th>
+              <th>Өдрийн квот</th>
+              <th>Төлөв</th>
+              <th>Үйлдэл</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${users
+              .map((u) => {
+                const uid = u.id || u.user_id || u.username;
+                const roleVal = normalizeRole(u.role);
+                const isActive = u.is_active !== false;
+                return `
+                  <tr>
+                    <td><strong>${escapeHtml(u.username)}</strong></td>
+                    <td>${escapeHtml(u.email || "—")}</td>
+                    <td>
+                      <select class="select-input" data-user-role="${escapeHtml(uid)}" style="min-width:130px; padding:5px 8px;">
+                        <option value="reader" ${roleVal === "reader" ? "selected" : ""}>reader</option>
+                        <option value="lawyer" ${roleVal === "lawyer" ? "selected" : ""}>lawyer</option>
+                        <option value="admin" ${roleVal === "admin" ? "selected" : ""}>admin</option>
+                      </select>
+                    </td>
+                    <td>${escapeHtml(u.daily_quota ?? 100)}</td>
+                    <td>
+                      <span class="badge ${isActive ? "badge-review-confirmed" : "badge-review-false_positive"}">
+                        ${isActive ? "Идэвхтэй" : "Идэвхгүй"}
+                      </span>
+                    </td>
+                    <td>
+                      <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                        <button type="button" class="btn btn-secondary" data-toggle-user-active="${escapeHtml(uid)}" data-next-active="${isActive ? "false" : "true"}">
+                          ${isActive ? "⏸️ Түр хаах" : "▶️ Идэвхжүүлэх"}
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-danger-outline" data-delete-user="${escapeHtml(uid)}">
+                          🗑️ Устгах
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      `;
+
+      container.querySelectorAll("[data-user-role]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          const userId = sel.dataset.userRole;
+          const newRole = sel.value;
+          try {
+            const resp = await apiFetch(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ role: newRole })
+            });
+            if (!resp.ok) {
+              throw new Error(await extractErrorMessage(resp, "Эрх шинэчилж чадсангүй"));
+            }
+            showToast(`Хэрэглэгчийн эрх шинэчлэгдлээ: ${newRole}`);
+            await loadAdminUsers();
+          } catch (err) {
+            showToast(`Алдаа: ${err.message}`);
+            await loadAdminUsers();
+          }
+        });
+      });
+
+      container.querySelectorAll("[data-toggle-user-active]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const userId = btn.dataset.toggleUserActive;
+          const nextActive = btn.dataset.nextActive === "true";
+          btn.disabled = true;
+          try {
+            const resp = await apiFetch(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ is_active: nextActive })
+            });
+            if (!resp.ok) {
+              throw new Error(await extractErrorMessage(resp, "Төлөв өөрчилж чадсангүй"));
+            }
+            showToast(nextActive ? "Хэрэглэгч идэвхжүүлэгдлээ" : "Хэрэглэгч идэвхгүй болголоо");
+            await loadAdminUsers();
+          } catch (err) {
+            showToast(`Алдаа: ${err.message}`);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+
+      container.querySelectorAll("[data-delete-user]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const userId = btn.dataset.deleteUser;
+          btn.disabled = true;
+          try {
+            const resp = await apiFetch(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+              method: "DELETE"
+            });
+            if (!resp.ok) {
+              throw new Error(await extractErrorMessage(resp, "Хэрэглэгч устгаж чадсангүй"));
+            }
+            showToast("Хэрэглэгч устгагдлаа / идэвхгүй болголоо");
+            await loadAdminUsers();
+          } catch (err) {
+            showToast(`Алдаа: ${err.message}`);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (err) {
+      container.innerHTML = `<div class="empty-state">Алдаа: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  const refreshUsersBtn = document.getElementById("refresh-users-btn");
+  if (refreshUsersBtn) {
+    refreshUsersBtn.addEventListener("click", loadAdminUsers);
+  }
+
+  const createUserForm = document.getElementById("create-user-form");
+  if (createUserForm) {
+    createUserForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const username = document.getElementById("new-user-username").value.trim();
+      const email = document.getElementById("new-user-email").value.trim();
+      const password = document.getElementById("new-user-password").value;
+      const role = document.getElementById("new-user-role").value;
+      const dailyQuota = Number(document.getElementById("new-user-quota").value || 200);
+      const submitBtn = document.getElementById("create-user-btn");
+
+      submitBtn.disabled = true;
+      try {
+        const resp = await apiFetch("/api/v1/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username,
+            email: email || null,
+            password,
+            role,
+            daily_quota: dailyQuota
+          })
+        });
+        if (!resp.ok) {
+          throw new Error(await extractErrorMessage(resp, "Хэрэглэгч үүсгэж чадсангүй"));
+        }
+        createUserForm.reset();
+        document.getElementById("new-user-quota").value = "200";
+        showToast(`Хэрэглэгч «${username}» үүсгэгдлээ`);
+        await loadAdminUsers();
+      } catch (err) {
+        showToast(`Алдаа: ${err.message}`);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
 
   // ------------------------------------------------------------------
   // System Status Boot

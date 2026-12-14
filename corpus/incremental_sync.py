@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,22 @@ from mn_legal_overlap_mvp import AdaptiveEmbeddingProvider
 DEFAULT_BGE_M3_COST_PER_1M_TOKENS_USD = 0.01
 DEFAULT_LLM_INPUT_COST_PER_1M_TOKENS_USD = 0.15
 DEFAULT_LLM_OUTPUT_COST_PER_1M_TOKENS_USD = 0.60
+DEFAULT_MAX_BUDGET_USD = 5.0
+PILOT_MAX_ACTS = 100
+
+
+class BudgetExceededError(PermissionError):
+    """Raised when estimated OpenRouter embedding cost exceeds the configured budget cap."""
+
+
+def estimate_texts_embedding_cost(
+    texts: Sequence[str],
+    embedding_cost_per_1m_tokens: float = DEFAULT_BGE_M3_COST_PER_1M_TOKENS_USD,
+) -> tuple[int, float]:
+    """Estimate token count and USD cost for embedding a batch of texts."""
+    total_tokens = sum(max(1, math.ceil(len(t) / 2)) for t in texts if t)
+    cost_usd = (total_tokens / 1_000_000) * embedding_cost_per_1m_tokens
+    return total_tokens, cost_usd
 
 
 def estimate_bulk_indexing_cost(
@@ -60,10 +77,12 @@ def estimate_bulk_indexing_cost(
         "embedding_cost_per_1m_tokens_usd": embedding_cost_per_1m_tokens,
         "estimated_embedding_cost_usd": embedding_cost_usd,
         "include_llm_audit": include_llm_audit,
-        "optional_llm_model": "google/gemini-2.5-flash",
+        "optional_llm_model": "google/gemini-2.5-flash-lite",
         "optional_llm_audit_tokens": llm_input_tokens + llm_output_tokens,
         "optional_llm_cost_usd": optional_llm_cost_usd,
         "total_estimated_cost_usd": total_estimated_cost_usd,
+        "default_max_budget_usd": DEFAULT_MAX_BUDGET_USD,
+        "exceeds_default_budget": total_estimated_cost_usd > DEFAULT_MAX_BUDGET_USD,
         "requires_human_approval": safe_acts > 0,
         "approval_message": (
             f"Estimated {total_provisions:,} provisions (~{total_tokens:,} tokens) across {safe_acts} acts: "
@@ -111,6 +130,9 @@ class SyncReport:
     repealed: int = 0
     errors: int = 0
     dry_run: bool = False
+    total_provisions: int = 0
+    estimated_tokens: int = 0
+    estimated_cost_usd: float = 0.0
     items: list[SyncItemResult] = field(default_factory=list)
     cost_estimate: Optional[dict[str, Any]] = None
 
@@ -123,6 +145,9 @@ class SyncReport:
             "repealed": self.repealed,
             "errors": self.errors,
             "dry_run": self.dry_run,
+            "total_provisions": self.total_provisions,
+            "estimated_tokens": self.estimated_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
             "cost_estimate": self.cost_estimate,
             "items": [asdict(item) for item in self.items],
         }
@@ -228,6 +253,8 @@ class IncrementalSyncEngine:
             "status": entry.status,
             "sector": entry.sector,
             "effective_date": entry.effective_date,
+            "enacted_date": entry.enacted_date,
+            "amendments": entry.amendments,
         }
         try:
             sig = inspect.signature(self.store.upsert_act)
@@ -256,16 +283,33 @@ class IncrementalSyncEngine:
         dry_run: bool = False,
         approve_paid_bulk: bool = False,
         paid_bulk_guard_threshold: int = 10,
+        max_budget_usd: float = DEFAULT_MAX_BUDGET_USD,
+        approve_pilot_budget: Optional[float] = None,
+        override_budget_guard: bool = False,
     ) -> SyncReport:
         """Incrementally sync fetched acts against existing_acts_by_law_id and the store."""
         report = SyncReport(dry_run=dry_run)
+        is_paid_openrouter = (
+            not dry_run and getattr(self.embedder, "active_mode", "mock") == "openrouter"
+        )
+
+        if approve_pilot_budget is not None:
+            if approve_pilot_budget <= 0:
+                raise ValueError("approve_pilot_budget must be greater than 0.")
+            if not override_budget_guard and approve_pilot_budget > max_budget_usd:
+                raise BudgetExceededError(
+                    f"Approved pilot budget ${approve_pilot_budget:.4f} exceeds max_budget_usd ${max_budget_usd:.4f}."
+                )
+            effective_budget_usd = (
+                float(approve_pilot_budget)
+                if override_budget_guard
+                else min(float(max_budget_usd), float(approve_pilot_budget))
+            )
+        else:
+            effective_budget_usd = float(max_budget_usd)
 
         # Pre-check paid bulk guard before incurring OpenRouter costs
-        if (
-            not dry_run
-            and not approve_paid_bulk
-            and getattr(self.embedder, "active_mode", "mock") == "openrouter"
-        ):
+        if is_paid_openrouter:
             changed_or_new = 0
             for doc in acts:
                 entry = doc.entry
@@ -281,9 +325,13 @@ class IncrementalSyncEngine:
                 if prev is None or prev.get("content_hash") != c_hash or prev.get("status") != "active":
                     changed_or_new += 1
 
-            if changed_or_new > paid_bulk_guard_threshold:
-                estimate = estimate_bulk_indexing_cost(num_acts=changed_or_new)
-                raise PermissionError(estimate["approval_message"])
+            pilot_approved = approve_pilot_budget is not None and changed_or_new <= PILOT_MAX_ACTS
+            if not approve_paid_bulk and not pilot_approved:
+                if changed_or_new > paid_bulk_guard_threshold:
+                    estimate = estimate_bulk_indexing_cost(num_acts=changed_or_new)
+                    raise PermissionError(estimate["approval_message"])
+
+        cumulative_cost_usd = 0.0
 
         for doc in acts:
             report.total_checked += 1
@@ -313,7 +361,9 @@ class IncrementalSyncEngine:
                         "status": "repealed",
                         "version": version,
                         "content_hash": content_hash,
+                        "enacted_date": entry.enacted_date,
                         "effective_date": entry.effective_date,
+                        "amendments_count": len(entry.amendments),
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                     }
                 report.repealed += 1
@@ -367,8 +417,19 @@ class IncrementalSyncEngine:
                 else:
                     parsed = self.parser.parse(clean_text, entry.title)
 
+                texts = [p.contextual_text for p in parsed.provisions]
+                batch_tokens, batch_cost = estimate_texts_embedding_cost(texts)
+
+                if is_paid_openrouter and not override_budget_guard:
+                    if cumulative_cost_usd + batch_cost > effective_budget_usd:
+                        self._save_state()
+                        raise BudgetExceededError(
+                            f"Aborting before paid OpenRouter embedding for law_id={entry.law_id}: "
+                            f"cumulative ${cumulative_cost_usd:.6f} + batch ${batch_cost:.6f} "
+                            f"exceeds budget cap ${effective_budget_usd:.4f} USD."
+                        )
+
                 if not dry_run:
-                    texts = [p.contextual_text for p in parsed.provisions]
                     embeddings = self.embedder.embed_texts(texts)
                     self._upsert_to_store(
                         entry=entry,
@@ -386,9 +447,16 @@ class IncrementalSyncEngine:
                         "version": new_version,
                         "content_hash": content_hash,
                         "adopted_date": entry.adopted_date,
+                        "enacted_date": entry.enacted_date,
                         "effective_date": entry.effective_date,
+                        "amendments_count": len(entry.amendments),
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                     }
+
+                cumulative_cost_usd += batch_cost
+                report.estimated_tokens += batch_tokens
+                report.estimated_cost_usd = round(cumulative_cost_usd, 6)
+                report.total_provisions += len(parsed.provisions)
 
                 if is_update:
                     report.updated += 1
@@ -408,6 +476,8 @@ class IncrementalSyncEngine:
                         annex_tables_count=len(getattr(parsed, "annex_tables", [])),
                     )
                 )
+            except BudgetExceededError:
+                raise
             except Exception as exc:
                 report.errors += 1
                 report.items.append(

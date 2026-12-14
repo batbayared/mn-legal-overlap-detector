@@ -31,11 +31,13 @@ from corpus.extended_parser import (  # noqa: E402
     extract_annex_tables_from_text,
 )
 from corpus.incremental_sync import (  # noqa: E402
+    BudgetExceededError,
     IncrementalSyncEngine,
     SyncCandidateAct,
     estimate_bulk_indexing_cost,
 )
 from corpus.sector_classifier import LEGAL_SECTORS, classify_legal_sector  # noqa: E402
+from legalinfo_cleaner import clean_legalinfo_html  # noqa: E402
 from mn_legal_overlap_mvp import (  # noqa: E402
     AdaptiveEmbeddingProvider,
     MongolianLegalParser,
@@ -469,3 +471,317 @@ def test_corpus_sync_cli_estimate_cost_and_fixtures_and_cron_guard(
     assert rc_cron == 2
     cron_out = json.loads(capsys.readouterr().out)
     assert cron_out["status"] == "refused_paid_bulk"
+
+
+# ---------------------------------------------------------------------------
+# 6. Workstream 3A: ajaxList Crawler, Amendments, Status & Budget Guard Tests
+# ---------------------------------------------------------------------------
+
+
+def test_legalinfo_cleaner_extracts_amendments_into_cleaned_act():
+    html = """
+    <html>
+      <head><title>Зөвшөөрлийн тухай хууль</title></head>
+      <body>
+        <div class="maincontenter">
+          <p>1 дүгээр зүйл. Хуулийн зорилт</p>
+          <p>1.1. Зөвшөөрөл олгох харилцааг зохицуулна.</p>
+          <p>/Энэ хэсгийг 2024 оны 5 дугаар сарын 17-ны өдрийн хуулиар өөрчлөн найруулсан./</p>
+          <p>1.2. Бүртгэл хөтөлнө. (Энэ хэсэгт 2025-01-10-ны өдрийн хуулиар өөрчлөлт оруулсан.)</p>
+          <p>/Энэ хэсгийг 2024 оны 5 дугаар сарын 17-ны өдрийн хуулиар өөрчлөн найруулсан./</p>
+        </div>
+      </body>
+    </html>
+    """
+    cleaned = clean_legalinfo_html(html, source_url="https://legalinfo.mn/mn/detail?lawId=7001")
+    assert cleaned.stripped_footnotes == 3
+    assert cleaned.amendments == [
+        {
+            "date": "2024 оны 5 дугаар сарын 17-ны өдөр",
+            "note": "/Энэ хэсгийг 2024 оны 5 дугаар сарын 17-ны өдрийн хуулиар өөрчлөн найруулсан./",
+        },
+        {
+            "date": "2025-01-10",
+            "note": "(Энэ хэсэгт 2025-01-10-ны өдрийн хуулиар өөрчлөлт оруулсан.)",
+        },
+    ]
+    assert "2024 оны 5 дугаар" not in cleaned.clean_text
+    assert "2025-01-10" not in cleaned.clean_text
+
+
+def test_crawler_ajax_list_parsing_post_retry_and_lookalike_status(monkeypatch: pytest.MonkeyPatch):
+    import httpx
+
+    page1_html = """
+    <div class="law-list-item row">
+      <div class="col-md-6">
+        <a href="https://legalinfo.mn/mn/detail?lawId=1" class="act-name fw-500">Монгол Улсын Үндсэн хууль</a>
+        <a href="https://legalinfo.mn/mn/detail?lawId=1&type=3" class="tab-link">Нэмэлт, өөрчлөлт</a>
+      </div>
+      <div class="col-md-3" data-block="enacteddate"><span>1992-01-13</span></div>
+      <div class="col-md-3" data-block="enforcementdate"><span>1992-02-12</span></div>
+    </div>
+    <div class="law-list-item row">
+      <div class="col-md-6">
+        <a href="https://legalinfo.mn/mn/detail?lawId=2" class="act-name fw-500">Хуучин татварын хууль</a>
+        <span class="note">Энэ хуулийг 2019 онд хyчингyй болсонд тооцсон.</span>
+      </div>
+      <div class="col-md-3" data-block="enacteddate"><span>2006-06-29</span></div>
+      <div class="col-md-3" data-block="enforcementdate"><span>-</span></div>
+    </div>
+    """
+
+    calls: list[dict[str, str]] = []
+    attempts = {"page1": 0}
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict[str, str]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.request = httpx.Request("POST", "https://legalinfo.mn/mn/ajaxList/")
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=self.request, response=self)  # type: ignore[arg-type]
+
+        def json(self) -> dict[str, str]:
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, data: dict[str, str]) -> FakeResponse:
+            assert url == "https://legalinfo.mn/mn/ajaxList/"
+            calls.append(dict(data))
+            if data["page"] == "1":
+                attempts["page1"] += 1
+                if attempts["page1"] == 1:
+                    return FakeResponse(503, {})
+                return FakeResponse(200, {"Html": page1_html, "word": ""})
+            return FakeResponse(200, {"Html": "", "word": ""})
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    crawler = LegalinfoCrawler()
+    entries = crawler.discover_catalog(
+        category_id="27",
+        max_pages=5,
+        request_delay_s=0.0,
+    )
+    assert attempts["page1"] == 2  # Retried 503 once and succeeded
+    assert calls[0]["filtercategorytypeid"] == "27"
+    assert calls[0]["isactive"] == "1"
+    assert calls[0]["isvalid"] == "1"
+    assert len(entries) == 2
+
+    assert entries[0].law_id == "1"
+    assert entries[0].title == "Монгол Улсын Үндсэн хууль"
+    assert entries[0].enacted_date == "1992-01-13"
+    assert entries[0].effective_date == "1992-02-12"
+    assert entries[0].status == "active"
+
+    assert entries[1].law_id == "2"
+    assert entries[1].enacted_date == "2006-06-29"
+    assert entries[1].effective_date is None
+    assert entries[1].status == "repealed"
+
+
+def test_detail_page_ignores_sidebar_repealed_menu_and_preserves_dates_and_amendments():
+    detail_html = """
+    <html>
+      <head><title>Татварын ерөнхий хууль</title></head>
+      <body>
+        <ul class="sub-menu">
+          <li class="menu-active"><a href="#">Хүчингүй эрх зүйн акт</a></li>
+          <li>Хүчингүй болсонд тооцсон жагсаалт</li>
+        </ul>
+        <div class="maincontenter">
+          <p>1 дүгээр зүйл. Хуулийн зорилт</p>
+          <p>1.1. Татвар ногдуулах харилцааг зохицуулна.</p>
+          <p>/Энэ хэсгийг 2023 оны 07 дугаар сарын 07-ны өдрийн хуулиар нэмсэн./</p>
+        </div>
+      </body>
+    </html>
+    """
+    entry = LegalinfoCatalogEntry(
+        law_id="16000",
+        title="Татварын ерөнхий хууль",
+        act_type="Хууль",
+        source_url="https://legalinfo.mn/mn/detail?lawId=16000",
+        status="active",
+        enacted_date="2019-03-22",
+        effective_date="2020-01-01",
+    )
+    crawler = LegalinfoCrawler()
+    doc = crawler.fetch_and_clean_act(entry, html=detail_html)
+
+    assert doc.entry.status == "active"
+    assert doc.entry.enacted_date == "2019-03-22"
+    assert doc.entry.effective_date == "2020-01-01"
+    assert len(doc.entry.amendments) == 1
+    assert doc.entry.amendments[0]["date"] == "2023 оны 07 дугаар сарын 07-ны өдөр"
+
+    repealed_html = """
+    <html>
+      <head><title>Хуучин хууль</title></head>
+      <body>
+        <div class="nom-header-top">/Энэ хуулийг 2020 оны 1 дүгээр сарын 10-ны өдрийн хуулиар хyчингyй болсонд тооцсон./</div>
+        <div class="maincontenter"><p>1 дүгээр зүйл. Зорилт</p><p>1.1. Хуучин заалт.</p></div>
+      </body>
+    </html>
+    """
+    doc_rep = crawler.fetch_and_clean_act(
+        LegalinfoCatalogEntry(
+            law_id="16001",
+            title="Хуучин хууль",
+            act_type="Хууль",
+            source_url="https://legalinfo.mn/mn/detail?lawId=16001",
+            status="active",
+        ),
+        html=repealed_html,
+    )
+    assert doc_rep.entry.status == "repealed"
+
+
+def test_incremental_sync_budget_cap_aborts_before_paid_embed_and_passes_new_fields():
+    mock_openrouter = MagicMock()
+    mock_openrouter.active_mode = "openrouter"
+    mock_openrouter.embed_texts.return_value = [[0.0] * 1024]
+
+    engine = IncrementalSyncEngine(store=None, embedder=mock_openrouter)
+    acts = [
+        SyncCandidateAct(
+            entry=LegalinfoCatalogEntry(
+                law_id="b1",
+                title="Татварын хууль",
+                act_type="Хууль",
+                source_url=canonical_legalinfo_url("b1"),
+            ),
+            clean_text="1 дүгээр зүйл. Зорилт\n1.1. " + ("Татварын зохицуулалт " * 30),
+        )
+    ]
+
+    with pytest.raises(BudgetExceededError, match="exceeds budget cap"):
+        engine.sync(acts, dry_run=False, approve_paid_bulk=True, max_budget_usd=0.000001)
+    mock_openrouter.embed_texts.assert_not_called()
+
+    # Verify Top-100 pilot approval allows >10 acts up to 100 within budget, and passes enacted_date/amendments
+    captured_kwargs: list[dict] = []
+
+    class RichStore:
+        def list_acts(self):
+            return []
+
+        def upsert_act(
+            self,
+            parsed,
+            embeddings,
+            act_type="Хууль",
+            source_url="",
+            law_id=None,
+            adopted_date=None,
+            is_draft=False,
+            effective_date=None,
+            status=None,
+            version=1,
+            sector=None,
+            content_hash=None,
+            enacted_date=None,
+            amendments=None,
+        ):
+            captured_kwargs.append(
+                {
+                    "law_id": law_id,
+                    "enacted_date": enacted_date,
+                    "amendments": amendments,
+                    "effective_date": effective_date,
+                }
+            )
+            return "act-uuid"
+
+    pilot_acts = [
+        SyncCandidateAct(
+            entry=LegalinfoCatalogEntry(
+                law_id=str(i),
+                title=f"Хууль {i}",
+                act_type="Хууль",
+                source_url=canonical_legalinfo_url(str(i)),
+                enacted_date="2024-01-15",
+                effective_date="2024-02-01",
+                amendments=[{"date": "2025-01-01", "note": "/Энэ хэсгийг өөрчилсөн./"}],
+            ),
+            clean_text=f"1 дүгээр зүйл. Зорилт\n1.1. Заалт {i}.",
+        )
+        for i in range(12)
+    ]
+    pilot_engine = IncrementalSyncEngine(store=RichStore(), embedder=mock_openrouter)
+    report = pilot_engine.sync(
+        pilot_acts,
+        dry_run=False,
+        approve_pilot_budget=5.0,
+        max_budget_usd=5.0,
+    )
+    assert report.inserted == 12
+    assert mock_openrouter.embed_texts.call_count == 12
+    assert captured_kwargs[0]["enacted_date"] == "2024-01-15"
+    assert captured_kwargs[0]["amendments"] == [{"date": "2025-01-01", "note": "/Энэ хэсгийг өөрчилсөн./"}]
+
+
+def test_corpus_sync_cli_live_pilot_ledger_and_store_close(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    sample_entries = [
+        LegalinfoCatalogEntry(
+            law_id="501",
+            title="Зөвшөөрлийн тухай хууль",
+            act_type="Хууль",
+            source_url="https://legalinfo.mn/mn/detail?lawId=501",
+            enacted_date="2022-06-17",
+        )
+    ]
+    sample_html = (
+        "<html><head><title>Зөвшөөрлийн тухай хууль</title></head>"
+        "<body><div class='maincontenter'>"
+        "<p>1 дүгээр зүйл. Зорилт</p>"
+        "<p>1.1. Зөвшөөрөл олгох харилцааг зохицуулна.</p>"
+        "</div></body></html>"
+    )
+
+    monkeypatch.setattr(LegalinfoCrawler, "discover_catalog", lambda self, **kw: sample_entries)
+    orig_fetch = LegalinfoCrawler.fetch_and_clean_act
+    monkeypatch.setattr(
+        LegalinfoCrawler,
+        "fetch_and_clean_act",
+        lambda self, entry, html=None: orig_fetch(self, entry, html=sample_html),
+    )
+
+    closed = {"flag": False}
+
+    class MockStore:
+        def list_acts(self):
+            return []
+
+        def upsert_act(self, parsed, embeddings, **kwargs):
+            return "uuid"
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(corpus_sync, "create_legal_store", lambda db_url: MockStore())
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+
+    rc = corpus_sync.main(["--top-n", "100", "--approve-pilot-budget", "5.0", "--max-budget-usd", "5.0"])
+    assert rc == 0
+    assert closed["flag"] is True
+    out = capsys.readouterr().out
+    assert "synced=1" in out
+    assert "total_provisions=1" in out
+    assert "estimated_cost_usd=$" in out

@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 from ai.gap_detector import (
+    KHTTKH_SOURCE_URL,
     PRELIMINARY_DISCLAIMER_MN,
     LegalGapFinding,
     resolve_verified_legalinfo_url,
+)
+
+logger = logging.getLogger(__name__)
+_ANY_LAW_MENTION_RE = re.compile(
+    r"([А-ЯӨҮЁ][А-ЯӨҮЁа-яөүё,\-\s]{3,80}\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?)"
+)
+_STANDARD_BASIS_LAWS = (
+    "хууль тогтоомжийн тухай хууль",
+    "монгол улсын их хурлын чуулганы хуралдааны дэгийн тухай хууль",
+    "эрүүгийн хууль",
+    "зөрчлийн тухай хууль",
+    "төрийн албаны тухай хууль",
+    "захиргааны ерөнхий хууль",
 )
 
 ACTIONABLE_OVERLAP_TYPES = {
@@ -435,3 +452,326 @@ class ZZSCompanionGenerator:
         if should_use_llm and self.llm_enricher is not None:
             return await self.llm_enricher(proposals, draft_title, findings, gaps)
         return proposals
+
+    def _coerce_gap_findings(self, gap_findings: Sequence[Any]) -> list[LegalGapFinding]:
+        converted: list[LegalGapFinding] = []
+        for g in gap_findings:
+            if isinstance(g, LegalGapFinding):
+                converted.append(g)
+            elif isinstance(g, dict):
+                basis = str(g.get("legal_basis") or "Хууль тогтоомжийн тухай хуулийн 28, 29 дүгээр зүйл")
+                converted.append(
+                    LegalGapFinding(
+                        gap_type=str(g.get("gap_type") or "MISSING_ELEMENT"),
+                        severity=str(g.get("severity") or "MEDIUM"),
+                        title=str(g.get("title") or ""),
+                        description=str(g.get("description") or ""),
+                        missing_element=str(g.get("missing_element") or g.get("title") or ""),
+                        recommendation=str(g.get("recommendation") or ""),
+                        legal_basis=basis,
+                        disclaimer=str(g.get("disclaimer") or PRELIMINARY_DISCLAIMER_MN),
+                        verbatim_source_text=str(g.get("verbatim_source_text") or ""),
+                        source_url=str(g.get("source_url") or KHTTKH_SOURCE_URL),
+                        legal_basis_url=str(g.get("legal_basis_url") or KHTTKH_SOURCE_URL),
+                        matched_act_url=str(g.get("matched_act_url") or ""),
+                    )
+                )
+        return converted
+
+    def _proposal_to_bundle_item(self, prop: CompanionAmendmentProposal, draft_title: str) -> dict[str, str]:
+        d = prop.to_dict()
+        d["bill_title"] = draft_title
+        d["provision_reference"] = prop.target_article_code
+        d["redraft_proposal"] = prop.amendment_wording
+        d["rationale"] = prop.legal_justification
+        return d
+
+    async def generate_with_llm(
+        self,
+        draft_title: str,
+        findings: list[dict[str, Any]],
+        gap_findings: list[dict[str, Any]],
+        kg_insights: list[dict[str, Any]],
+        auditor: Any = None,
+        max_proposals: int = 8,
+        use_llm: bool = True,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Generate grounded parliamentary ЗЗС bundle, enriched via 2-tier OpenRouter LLM when available."""
+        converted_gaps = self._coerce_gap_findings(gap_findings)
+        proposals = self.generate(draft_title, findings, gaps=converted_gaps)
+
+        # Include KG mandate collision / cascade insights if not already represented
+        existing_laws = {p.target_law_title for p in proposals}
+        for ins in kg_insights:
+            if not isinstance(ins, dict):
+                continue
+            itype = str(ins.get("insight_type") or "")
+            if itype not in {"MANDATE_COLLISION", "CASCADE_IMPACT"}:
+                continue
+            involved = [str(x) for x in (ins.get("involved_laws") or []) if str(x).strip()]
+            target_law = next((law for law in involved if law != draft_title), draft_title)
+            if target_law in existing_laws and len(proposals) >= max(1, max_proposals):
+                continue
+            existing_laws.add(target_law)
+            src_urls = [str(u) for u in (ins.get("source_urls") or []) if str(u).strip()]
+            raw_url = str(ins.get("source_url") or (src_urls[0] if src_urls else ""))
+            verified_url = resolve_verified_legalinfo_url(target_law, explicit_url=raw_url or None)
+            verbatim = str(ins.get("verbatim_source_text") or ins.get("path_description") or draft_title).strip()
+            rec = str(ins.get("recommendation") or "").strip()
+            proposals.append(
+                CompanionAmendmentProposal(
+                    proposal_type="DRAFT_ZZS",
+                    target_law_title=draft_title,
+                    target_article_code="Бүрэн эрхийн зүйл",
+                    target_source_url=verified_url,
+                    verbatim_active_text=verbatim,
+                    draft_conflict_excerpt=verbatim,
+                    amendment_wording=(
+                        f'«Төслийн холбогдох зүйлд: "{rec or "Эрх бүхий байгууллагын чиг үүргийг хүчин төгөлдөр хуультай давхардуулахгүйгээр зааглан тогтооно."}" гэж өөрчлөн найруулах»'
+                    ),
+                    legal_justification=(
+                        "Монгол Улсын Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлд заасны дагуу "
+                        f"{ins.get('agency_name') or 'төрийн байгууллага'}-ын «{ins.get('domain_label') or 'чиг үүрэг'}» "
+                        "давхардлыг арилгав."
+                    ),
+                    disclaimer=PRELIMINARY_DISCLAIMER_MN,
+                )
+            )
+
+        cap = max(1, max_proposals) if max_proposals > 0 else len(proposals)
+        selected = proposals[:cap]
+        bundle_items = [self._proposal_to_bundle_item(p, draft_title) for p in selected]
+        warnings: list[str] = []
+
+        def _build_bundle(items: list[dict[str, str]], engine: str) -> dict[str, Any]:
+            return {
+                "draft_title": draft_title,
+                "document_title": (
+                    f"«{draft_title}»-д өргөн мэдүүлэх зарчмын зөрүүтэй санал болон "
+                    "дагалдах хуулийн төслийн багц"
+                ),
+                "proposals": items,
+                "draft_zzs": [x for x in items if x.get("proposal_type") == "DRAFT_ZZS"],
+                "companion_amendments": [x for x in items if x.get("proposal_type") == "COMPANION_AMENDMENT"],
+                "kg_summary_count": len(kg_insights),
+                "engine": engine,
+                "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            }
+
+        if not bundle_items or not use_llm:
+            return (_build_bundle(bundle_items, "deterministic"), warnings)
+
+        client = (getattr(auditor, "client", None) or getattr(auditor, "_client", None)) if auditor is not None else None
+        if client is None:
+            if auditor is not None:
+                msg = (
+                    "ЗЗС-ийн LLM найруулга хийгдсэнгүй (API client тохируулаагүй тул "
+                    "дүрэмд суурилсан загвар буцаалаа)."
+                )
+                logger.warning(msg)
+                warnings.append(msg)
+                if hasattr(auditor, "record_warning"):
+                    auditor.record_warning(msg, is_fallback=True)
+            return (_build_bundle(bundle_items, "deterministic_fallback"), warnings)
+
+        # Build allowed-law context to block hallucinated citations in LLM wording
+        context_parts = [draft_title, *_STANDARD_BASIS_LAWS]
+        for f in findings:
+            context_parts.extend(
+                [
+                    str(f.get("matched_act_title") or ""),
+                    str(f.get("draft_raw_text") or ""),
+                    str(f.get("matched_raw_text") or ""),
+                ]
+            )
+        for g in converted_gaps:
+            context_parts.extend([g.title, g.description, g.verbatim_source_text, g.legal_basis])
+        for ins in kg_insights:
+            if isinstance(ins, dict):
+                context_parts.extend([str(x) for x in (ins.get("involved_laws") or [])])
+                context_parts.append(str(ins.get("verbatim_source_text") or ""))
+        allowed_context = " ".join(context_parts).lower()
+
+        fast_model = (
+            getattr(auditor, "fast_model", None)
+            or os.getenv("LLM_FAST_MODEL")
+            or getattr(auditor, "model", None)
+            or "google/gemini-2.5-flash-lite"
+        )
+        strong_model = getattr(auditor, "model", None) or fast_model
+        fallback_model = getattr(auditor, "fallback_model", None) or ""
+        ai_mode = getattr(auditor, "ai_mode", "cloud")
+        use_two_tier = bool(getattr(auditor, "use_two_tier", True))
+
+        system_prompt = (
+            "Та бол Монгол Улсын Их Хурлын Тамгын газрын хуулийн төсөл боловсруулах ахлах хуульч юм. "
+            "Өгөгдсөн эх заалтууд, зөрчил/давхардлын дүгнэлт, цоорхой болон KG чиг үүргийн давхцалд "
+            "үндэслэн Монгол Улсын Их Хурлын чуулганы хуралдааны дэгийн тухай хууль болон Хууль тогтоомжийн "
+            "тухай хуулийн 29, 30 дугаар зүйлд бүрэн нийцсэн «Зарчмын зөрүүтэй санал» (ЗЗС) болон дагалдах "
+            "хуулийн томьёоллыг найруулна уу.\n"
+            "Хатуу дүрэм:\n"
+            "- Зөвхөн өгөгдсөн хуулийн нэрс ба ХТтХ 29-30-ийг ашигла; өөр хуулийн нэр бүү зохио.\n"
+            "- Зөвхөн JSON объект буцаа: "
+            '{"proposals": [{"index": 0, "provision_reference": "...", "redraft_proposal": "...", "rationale": "..."}]}'
+        )
+        payload_input = {
+            "draft_title": draft_title,
+            "baseline_proposals": [
+                {
+                    "index": idx,
+                    "proposal_type": item["proposal_type"],
+                    "target_law_title": item["target_law_title"],
+                    "provision_reference": item["provision_reference"],
+                    "verbatim_active_text": item["verbatim_active_text"][:500],
+                    "draft_conflict_excerpt": item["draft_conflict_excerpt"][:500],
+                    "baseline_redraft": item["redraft_proposal"],
+                    "baseline_rationale": item["rationale"],
+                }
+                for idx, item in enumerate(bundle_items)
+            ],
+            "kg_insights_summary": [
+                {
+                    "insight_type": ins.get("insight_type"),
+                    "agency_name": ins.get("agency_name"),
+                    "domain_label": ins.get("domain_label"),
+                    "involved_laws": ins.get("involved_laws"),
+                }
+                for ins in kg_insights[:5]
+                if isinstance(ins, dict)
+            ],
+        }
+        user_prompt = json.dumps(payload_input, ensure_ascii=False)
+
+        async def _call_zzs_model(model_name: str, prompt_text: str, tier: str) -> list[dict[str, Any]]:
+            resp = await client.chat.completions.create(
+                model=model_name,
+                temperature=0.15,
+                max_tokens=2000,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt_text},
+                ],
+                response_format={"type": "json_object"},
+                timeout=60.0,
+            )
+            if hasattr(auditor, "record_usage"):
+                auditor.record_usage(resp, tier=tier)
+            raw_content = resp.choices[0].message.content or "{}"
+            cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE | re.DOTALL)
+            parsed_json = json.loads(cleaned_json)
+            if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("proposals"), list):
+                raise ValueError("LLM ZZS response missing 'proposals' list")
+            return parsed_json["proposals"]
+
+        llm_items: Optional[list[dict[str, Any]]] = None
+        errors: list[str] = []
+
+        can_two_tier = (
+            use_two_tier
+            and ai_mode == "cloud"
+            and bool(fast_model)
+            and bool(strong_model)
+            and fast_model != strong_model
+        )
+        if can_two_tier:
+            try:
+                tier1_items = await _call_zzs_model(fast_model, user_prompt, tier="tier1")
+                llm_items = tier1_items
+                has_high = any(str(f.get("severity") or "").upper() == "HIGH" for f in findings) or any(
+                    g.severity == "HIGH" for g in converted_gaps
+                )
+                if has_high:
+                    verify_prompt = (
+                        f"{user_prompt}\n\n"
+                        f"Эхний шатны ЗЗС найруулга ({fast_model}):\n"
+                        f"{json.dumps({'proposals': tier1_items}, ensure_ascii=False)}\n"
+                        "Дээрх саналын зүйл заалт, ХТтХ 29-30-ын үндэслэлийг эцсийн байдлаар нягтлан сайжруулж JSON буцаа."
+                    )
+                    for model_name in [strong_model, fallback_model]:
+                        if not model_name:
+                            continue
+                        try:
+                            llm_items = await _call_zzs_model(model_name, verify_prompt, tier="tier2")
+                            break
+                        except Exception as exc:
+                            errors.append(f"{model_name}: {exc}")
+                    else:
+                        warn = (
+                            f"ЗЗС Tier-2 баталгаажуулалт амжилтгүй ({'; '.join(errors)}); "
+                            f"Tier-1 ({fast_model}) найруулгыг хадгаллаа."
+                        )
+                        logger.warning(warn)
+                        warnings.append(warn)
+                        if hasattr(auditor, "record_warning"):
+                            auditor.record_warning(warn, is_fallback=False)
+            except Exception as exc:
+                errors.append(f"{fast_model}: {exc}")
+
+        if llm_items is None:
+            for model_name in [strong_model, fallback_model]:
+                if not model_name:
+                    continue
+                try:
+                    llm_items = await _call_zzs_model(model_name, user_prompt, tier="tier2")
+                    break
+                except Exception as exc:
+                    errors.append(f"{model_name}: {exc}")
+
+        if llm_items is None:
+            msg = f"ЗЗС-ийн LLM найруулга амжилтгүй боллоо: {'; '.join(errors) or 'unknown error'}"
+            logger.warning(msg)
+            warnings.append(msg)
+            if hasattr(auditor, "record_warning"):
+                auditor.record_warning(msg, is_fallback=True)
+            return (_build_bundle(bundle_items, "deterministic_fallback"), warnings)
+
+        by_idx: dict[int, dict[str, Any]] = {}
+        for pos, item in enumerate(llm_items):
+            if not isinstance(item, dict):
+                continue
+            raw_idx = item.get("index", pos)
+            try:
+                idx = int(raw_idx)
+            except (TypeError, ValueError):
+                idx = pos
+            by_idx[idx] = item
+
+        enriched: list[dict[str, str]] = []
+        for idx, base in enumerate(bundle_items):
+            merged = dict(base)
+            upd = by_idx.get(idx)
+            if upd is not None:
+                redraft = str(upd.get("redraft_proposal") or upd.get("amendment_wording") or "").strip()
+                if redraft:
+                    hallucinated = False
+                    for mentioned in _ANY_LAW_MENTION_RE.findall(redraft):
+                        m_stem = re.sub(
+                            r"\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?$",
+                            "",
+                            mentioned.lower(),
+                        ).strip()
+                        if m_stem and m_stem not in allowed_context:
+                            hallucinated = True
+                            warn = (
+                                f"ЗЗС #{idx + 1} саналд эх баримтад байхгүй хууль дурдсан тул "
+                                "дүрэмд суурилсан томьёоллыг хадгаллаа."
+                            )
+                            logger.warning(warn)
+                            warnings.append(warn)
+                            break
+                    if not hallucinated:
+                        merged["amendment_wording"] = redraft
+                        merged["redraft_proposal"] = redraft
+
+                rationale = str(upd.get("rationale") or upd.get("legal_justification") or "").strip()
+                if rationale:
+                    merged["legal_justification"] = rationale
+                    merged["rationale"] = rationale
+
+                prov_ref = str(upd.get("provision_reference") or "").strip()
+                if prov_ref:
+                    merged["target_article_code"] = prov_ref
+                    merged["provision_reference"] = prov_ref
+            enriched.append(merged)
+
+        return (_build_bundle(enriched, "llm"), warnings)

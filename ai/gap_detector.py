@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from mn_legal_overlap_mvp import LAW_REF_RE, ParsedActResult, normalize_term
+
+logger = logging.getLogger(__name__)
 
 PRELIMINARY_DISCLAIMER_MN = (
     "Анхааруулга: Энэхүү дүгнэлт нь урьдчилсан шинжилгээний лавлагаа бөгөөд "
@@ -29,16 +34,65 @@ def resolve_verified_legalinfo_url(
     explicit_url: Optional[str] = None,
     law_id: Optional[str] = None,
 ) -> str:
-    """Return a verified legalinfo.mn URL from explicit input, law_id, or verified registry."""
+    """Return a verified legalinfo.mn URL from explicit input, law_id, or verified registry, else ''."""
     if explicit_url and re.match(r"^https?://(?:www\.)?legalinfo\.mn/mn/detail\?lawId=\d+", explicit_url.strip()):
         return explicit_url.strip()
     if law_id and re.fullmatch(r"\d+", str(law_id).strip()):
         return f"https://legalinfo.mn/mn/detail?lawId={str(law_id).strip()}"
     norm = normalize_term(law_title)
-    for known_title, url in VERIFIED_LEGALINFO_URLS.items():
-        if normalize_term(known_title) == norm or (norm and normalize_term(known_title) in norm):
-            return url
-    return KHTTKH_SOURCE_URL
+    if norm:
+        for known_title, url in VERIFIED_LEGALINFO_URLS.items():
+            known_norm = normalize_term(known_title)
+            if known_norm == norm or known_norm in norm:
+                return url
+    return ""
+
+
+AMENDMENT_BILL_PATTERNS = (
+    re.compile(r"нэмэлт,?\s+өөрчлөлт\s+оруулах\s+тухай", re.IGNORECASE),
+    re.compile(r"өөрчлөлт\s+оруулах\s+тухай", re.IGNORECASE),
+    re.compile(r"нэмэлт\s+оруулах\s+тухай", re.IGNORECASE),
+    re.compile(r"хүчингүй\s+болсонд\s+тооцох\s+тухай", re.IGNORECASE),
+)
+
+
+def is_amendment_bill(parsed: ParsedActResult, full_text: str = "") -> bool:
+    """Return True if the draft bill is an amending or repealing bill rather than a standalone law."""
+    samples: list[str] = [parsed.title or ""]
+    for prov in parsed.provisions[:2]:
+        text_piece = f"{prov.article_title} {prov.raw_text}".strip()
+        if text_piece and "дагалдах" not in text_piece.lower():
+            samples.append(text_piece)
+    if full_text:
+        opening_lines = [
+            ln.strip()
+            for ln in full_text.splitlines()
+            if ln.strip() and "дагалдах" not in ln.lower()
+        ][:4]
+        samples.extend(opening_lines)
+    combined_head = "\n".join(samples)
+    return any(pat.search(combined_head) for pat in AMENDMENT_BILL_PATTERNS)
+
+
+def _extract_parent_law_norm(draft_title: str) -> str:
+    """Extract normalized parent law title from an amendment bill title, if any."""
+    cleaned = re.sub(
+        r"\s+(?:нэмэлт,?\s+өөрчлөлт\s+оруулах|өөрчлөлт\s+оруулах|нэмэлт\s+оруулах|"
+        r"хүчингүй\s+болсонд\s+тооцох)\s+тухай.*$",
+        "",
+        draft_title.strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned = re.sub(r"хууль[дт]$", "хууль", cleaned, flags=re.IGNORECASE)
+    return normalize_term(cleaned)
+
+
+def _legal_basis_url_for(legal_basis: str) -> str:
+    """Return KHTTKH_SOURCE_URL only when legal_basis explicitly cites Хууль тогтоомжийн тухай хууль."""
+    low = (legal_basis or "").lower()
+    if "хууль тогтоомжийн тухай хуул" in low or "хттх" in low:
+        return KHTTKH_SOURCE_URL
+    return ""
 
 
 @dataclass
@@ -55,6 +109,8 @@ class LegalGapFinding:
     disclaimer: str = PRELIMINARY_DISCLAIMER_MN
     verbatim_source_text: str = ""
     source_url: str = KHTTKH_SOURCE_URL
+    legal_basis_url: str = KHTTKH_SOURCE_URL
+    matched_act_url: str = ""
 
     def to_dict(self) -> dict[str, str]:
         """Serialize gap finding to dictionary."""
@@ -66,6 +122,8 @@ class LegalGapFinding:
             "missing_element": self.missing_element,
             "recommendation": self.recommendation,
             "legal_basis": self.legal_basis,
+            "legal_basis_url": self.legal_basis_url,
+            "matched_act_url": self.matched_act_url,
             "disclaimer": self.disclaimer,
             "verbatim_source_text": self.verbatim_source_text,
             "source_url": self.source_url,
@@ -220,172 +278,201 @@ class LegalGapDetector:
                 return lines[-1] if prefer_last else lines[0]
         return parsed.title.strip()
 
+    def _body_text(self, parsed: ParsedActResult, full_text: str) -> str:
+        parts: list[str] = []
+        for prov in parsed.provisions:
+            if prov.chapter_title:
+                parts.append(prov.chapter_title)
+            if prov.article_title:
+                parts.append(prov.article_title)
+            if prov.raw_text:
+                parts.append(prov.raw_text)
+        if full_text:
+            parts.append(full_text)
+        return "\n".join(parts)
+
     def analyze(self, parsed: ParsedActResult, full_text: str = "") -> list[LegalGapFinding]:
         """Run deterministic Mongolian legislative gap checks against ХТтХ requirements."""
         combined = self._combined_text(parsed, full_text)
+        body_only = self._body_text(parsed, full_text)
+        amendment_mode = is_amendment_bill(parsed, full_text=full_text)
         findings: list[LegalGapFinding] = []
 
-        # 1. MISSING_LIABILITY
-        has_liability = any(pat.search(combined) for pat in LIABILITY_PATTERNS)
-        if not has_liability:
-            obligation_re = re.compile(r"(?:үүрэгтэй|хориглоно|шаардана|хэрэгжүүлнэ)", re.IGNORECASE)
-            excerpt = self._pick_verbatim_excerpt(parsed, full_text, obligation_re, prefer_last=True)
-            findings.append(
-                LegalGapFinding(
-                    gap_type="MISSING_LIABILITY",
-                    severity="HIGH",
-                    title="Хууль зөрчигчид хүлээлгэх хариуцлагын зүйл, заалт дутуу",
-                    description=(
-                        f"«{parsed.title}» төсөлд хууль зөрчсөн хүн, хуулийн этгээд болон албан тушаалтанд "
-                        "Эрүүгийн хууль, Зөрчлийн тухай хууль, эсхүл Төрийн албаны тухай хуульд заасны дагуу "
-                        "хүлээлгэх хариуцлагын бие даасан зүйл, заалт тусгагдаагүй байна."
-                    ),
-                    missing_element=(
-                        "Хууль зөрчигчид хүлээлгэх хариуцлагын зүйл, заалт "
-                        "(Эрүүгийн хууль, Зөрчлийн тухай хууль, Төрийн албаны тухай хуулийн ишлэл)"
-                    ),
-                    recommendation=(
-                        "Хуулийн төсөлд «Хууль зөрчигчид хүлээлгэх хариуцлага» зүйл нэмж, "
-                        "«Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл нь гэмт хэргийн шинжгүй бол "
-                        "Төрийн албаны тухай хуульд заасан хариуцлага хүлээлгэнэ. Энэ хуулийг зөрчсөн хүн, "
-                        "хуулийн этгээдэд Эрүүгийн хууль, эсхүл Зөрчлийн тухай хуульд заасан хариуцлага хүлээлгэнэ.» "
-                        "гэсэн зохицуулалт болон Зөрчлийн тухай хуульд нэмэлт оруулах дагалдах төслийг тусгах."
-                    ),
-                    legal_basis=(
-                        "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3 дахь хэсэг, "
-                        "29 дүгээр зүйл"
-                    ),
-                    disclaimer=PRELIMINARY_DISCLAIMER_MN,
-                    verbatim_source_text=excerpt,
-                    source_url=KHTTKH_SOURCE_URL,
+        if not amendment_mode:
+            # 1. MISSING_LIABILITY (standalone bills only; parent act holds liability chapter for amendments)
+            has_liability = any(pat.search(combined) for pat in LIABILITY_PATTERNS)
+            if not has_liability:
+                obligation_re = re.compile(r"(?:үүрэгтэй|хориглоно|шаардана|хэрэгжүүлнэ)", re.IGNORECASE)
+                excerpt = self._pick_verbatim_excerpt(parsed, full_text, obligation_re, prefer_last=True)
+                basis = "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3 дахь хэсэг, 29 дүгээр зүйл"
+                basis_url = _legal_basis_url_for(basis)
+                findings.append(
+                    LegalGapFinding(
+                        gap_type="MISSING_LIABILITY",
+                        severity="HIGH",
+                        title="Хууль зөрчигчид хүлээлгэх хариуцлагын зүйл, заалт дутуу",
+                        description=(
+                            f"«{parsed.title}» төсөлд хууль зөрчсөн хүн, хуулийн этгээд болон албан тушаалтанд "
+                            "Эрүүгийн хууль, Зөрчлийн тухай хууль, эсхүл Төрийн албаны тухай хуульд заасны дагуу "
+                            "хүлээлгэх хариуцлагын бие даасан зүйл, заалт тусгагдаагүй байна."
+                        ),
+                        missing_element=(
+                            "Хууль зөрчигчид хүлээлгэх хариуцлагын зүйл, заалт "
+                            "(Эрүүгийн хууль, Зөрчлийн тухай хууль, Төрийн албаны тухай хуулийн ишлэл)"
+                        ),
+                        recommendation=(
+                            "Хуулийн төсөлд «Хууль зөрчигчид хүлээлгэх хариуцлага» зүйл нэмж, "
+                            "«Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл нь гэмт хэргийн шинжгүй бол "
+                            "Төрийн албаны тухай хуульд заасан хариуцлага хүлээлгэнэ. Энэ хуулийг зөрчсөн хүн, "
+                            "хуулийн этгээдэд Эрүүгийн хууль, эсхүл Зөрчлийн тухай хуульд заасан хариуцлага хүлээлгэнэ.» "
+                            "гэсэн зохицуулалт болон Зөрчлийн тухай хуульд нэмэлт оруулах дагалдах төслийг тусгах."
+                        ),
+                        legal_basis=basis,
+                        disclaimer=PRELIMINARY_DISCLAIMER_MN,
+                        verbatim_source_text=excerpt,
+                        source_url=basis_url,
+                        legal_basis_url=basis_url,
+                        matched_act_url="",
+                    )
                 )
-            )
 
-        # 2. MISSING_IMPLEMENTING_AGENCY
-        has_implementing_agency = False
-        for prov in parsed.provisions:
-            if IMPLEMENTING_ORGAN_RE.search(prov.raw_text) and (
-                IMPLEMENTING_VERB_RE.search(prov.raw_text) or "бүрэн эрх" in prov.article_title.lower()
-            ):
-                has_implementing_agency = True
-                break
-        if not has_implementing_agency and full_text:
-            if IMPLEMENTING_ORGAN_RE.search(full_text) and IMPLEMENTING_VERB_RE.search(full_text):
-                has_implementing_agency = True
+            # 2. MISSING_IMPLEMENTING_AGENCY
+            has_implementing_agency = False
+            for prov in parsed.provisions:
+                if IMPLEMENTING_ORGAN_RE.search(prov.raw_text) and (
+                    IMPLEMENTING_VERB_RE.search(prov.raw_text) or "бүрэн эрх" in prov.article_title.lower()
+                ):
+                    has_implementing_agency = True
+                    break
+            if not has_implementing_agency and full_text:
+                if IMPLEMENTING_ORGAN_RE.search(full_text) and IMPLEMENTING_VERB_RE.search(full_text):
+                    has_implementing_agency = True
 
-        if not has_implementing_agency:
-            generic_agency_re = re.compile(r"эрх\s+бүхий\s+байгууллага", re.IGNORECASE)
-            excerpt = self._pick_verbatim_excerpt(parsed, full_text, generic_agency_re, prefer_last=False)
-            findings.append(
-                LegalGapFinding(
-                    gap_type="MISSING_IMPLEMENTING_AGENCY",
-                    severity="HIGH",
-                    title="Хэрэгжүүлэх төрийн захиргааны төв байгууллага / эрх бүхий этгээд тодорхойгүй",
-                    description=(
-                        f"«{parsed.title}» төсөлд хуулийн хэрэгжилтийг зохион байгуулах, хяналт тавих "
-                        "Засгийн газар, асуудал эрхэлсэн төрийн захиргааны төв байгууллага буюу эрх бүхий "
-                        "төрийн байгууллагын бүрэн эрхийг чиг үүргээр нь тодорхой заагаагүй байна."
-                    ),
-                    missing_element=(
-                        "Хэрэгжүүлэх төрийн захиргааны төв байгууллага, Засгийн газар эсхүл "
-                        "эрх бүхий байгууллагын бүрэн эрхийн зохицуулалт"
-                    ),
-                    recommendation=(
-                        "Төсөлд «Төрийн байгууллагын бүрэн эрх» зүйл тусгаж, «... асуудал эрхэлсэн "
-                        "төрийн захиргааны төв байгууллага» хэлбэрээр (Хууль тогтоомжийн төсөл боловсруулах "
-                        "аргачлалын 5.2.1.5) хэрэгжүүлэх байгууллага, чиг үүргийг тодорхойлох."
-                    ),
-                    legal_basis=(
-                        "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3 дахь хэсэг; "
-                        "ЗГ-ын 2016 оны 59 дүгээр тогтоолын хавсралт (Аргачлал)-ын 5.2.1.5"
-                    ),
-                    disclaimer=PRELIMINARY_DISCLAIMER_MN,
-                    verbatim_source_text=excerpt,
-                    source_url=KHTTKH_SOURCE_URL,
+            if not has_implementing_agency:
+                generic_agency_re = re.compile(r"эрх\s+бүхий\s+байгууллага", re.IGNORECASE)
+                excerpt = self._pick_verbatim_excerpt(parsed, full_text, generic_agency_re, prefer_last=False)
+                basis = (
+                    "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3 дахь хэсэг; "
+                    "ЗГ-ын 2016 оны 59 дүгээр тогтоолын хавсралт (Аргачлал)-ын 5.2.1.5"
                 )
-            )
+                basis_url = _legal_basis_url_for(basis)
+                findings.append(
+                    LegalGapFinding(
+                        gap_type="MISSING_IMPLEMENTING_AGENCY",
+                        severity="HIGH",
+                        title="Хэрэгжүүлэх төрийн захиргааны төв байгууллага / эрх бүхий этгээд тодорхойгүй",
+                        description=(
+                            f"«{parsed.title}» төсөлд хуулийн хэрэгжилтийг зохион байгуулах, хяналт тавих "
+                            "Засгийн газар, асуудал эрхэлсэн төрийн захиргааны төв байгууллага буюу эрх бүхий "
+                            "төрийн байгууллагын бүрэн эрхийг чиг үүргээр нь тодорхой заагаагүй байна."
+                        ),
+                        missing_element=(
+                            "Хэрэгжүүлэх төрийн захиргааны төв байгууллага, Засгийн газар эсхүл "
+                            "эрх бүхий байгууллагын бүрэн эрхийн зохицуулалт"
+                        ),
+                        recommendation=(
+                            "Төсөлд «Төрийн байгууллагын бүрэн эрх» зүйл тусгаж, «... асуудал эрхэлсэн "
+                            "төрийн захиргааны төв байгууллага» хэлбэрээр (Хууль тогтоомжийн төсөл боловсруулах "
+                            "аргачлалын 5.2.1.5) хэрэгжүүлэх байгууллага, чиг үүргийг тодорхойлох."
+                        ),
+                        legal_basis=basis,
+                        disclaimer=PRELIMINARY_DISCLAIMER_MN,
+                        verbatim_source_text=excerpt,
+                        source_url=basis_url,
+                        legal_basis_url=basis_url,
+                        matched_act_url="",
+                    )
+                )
 
-        # 3. MISSING_RULEMAKING_AUTHORITY
-        explicit_rulemaking_provs = [
-            p
-            for p in parsed.provisions
-            if RULEMAKING_MENTION_RE.search(p.raw_text)
-            and RULEMAKING_ACTION_RE.search(p.raw_text)
-            and RULEMAKING_AUTHORITY_RE.search(p.raw_text)
-        ]
-        ambiguous_rulemaking_prov = next(
-            (
+            # 3. MISSING_RULEMAKING_AUTHORITY
+            explicit_rulemaking_provs = [
                 p
                 for p in parsed.provisions
                 if RULEMAKING_MENTION_RE.search(p.raw_text)
                 and RULEMAKING_ACTION_RE.search(p.raw_text)
-                and not RULEMAKING_AUTHORITY_RE.search(p.raw_text)
-                and not any(
-                    ep.article_number == p.article_number for ep in explicit_rulemaking_provs
-                )
-            ),
-            None,
-        )
-        has_any_rulemaking = bool(explicit_rulemaking_provs) or (
-            bool(RULEMAKING_MENTION_RE.search(combined))
-            and bool(RULEMAKING_ACTION_RE.search(combined))
-            and bool(RULEMAKING_AUTHORITY_RE.search(combined))
-            and ambiguous_rulemaking_prov is None
-        )
-
-        if ambiguous_rulemaking_prov is not None:
-            findings.append(
-                LegalGapFinding(
-                    gap_type="MISSING_RULEMAKING_AUTHORITY",
-                    severity="HIGH",
-                    title="Журам, аргачлал батлах эрх хэмжээг хэн хэрэгжүүлэх нь тодорхойгүй",
-                    description=(
-                        f"Төслийн {ambiguous_rulemaking_prov.provision_code} дахь хэсэг/заалтад журам, "
-                        "аргачлалаар зохицуулах ишлэл орсон боловч уг захиргааны хэм хэмжээний актыг "
-                        "аль эрх бүхий этгээд (Засгийн газар, сайд, эсхүл төрийн захиргааны төв байгууллага) "
-                        "батлах эрх хэмжээг тодорхой заагаагүй байна."
-                    ),
-                    missing_element="Журам, аргачлал батлах эрх бүхий субьектийн тодорхойлолт",
-                    recommendation=(
-                        f"Төслийн {ambiguous_rulemaking_prov.provision_code} дахь заалтад "
-                        "«... журмыг Засгийн газар / ... асуудал эрхэлсэн Засгийн газрын гишүүн батална» "
-                        "гэж батлах эрх бүхий этгээдийг шууд нэрлэн томьёолох."
-                    ),
-                    legal_basis=(
-                        "Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйл; "
-                        "Захиргааны ерөнхий хуулийн захиргааны хэм хэмжээний акт батлах эрх хэмжээний зарчим"
-                    ),
-                    disclaimer=PRELIMINARY_DISCLAIMER_MN,
-                    verbatim_source_text=ambiguous_rulemaking_prov.raw_text.strip(),
-                    source_url=KHTTKH_SOURCE_URL,
-                )
+                and RULEMAKING_AUTHORITY_RE.search(p.raw_text)
+            ]
+            ambiguous_rulemaking_prov = next(
+                (
+                    p
+                    for p in parsed.provisions
+                    if RULEMAKING_MENTION_RE.search(p.raw_text)
+                    and RULEMAKING_ACTION_RE.search(p.raw_text)
+                    and not RULEMAKING_AUTHORITY_RE.search(p.raw_text)
+                    and not any(
+                        ep.article_number == p.article_number for ep in explicit_rulemaking_provs
+                    )
+                ),
+                None,
             )
-        elif not has_any_rulemaking:
-            excerpt = self._pick_verbatim_excerpt(parsed, full_text, RULEMAKING_MENTION_RE, prefer_last=False)
-            findings.append(
-                LegalGapFinding(
-                    gap_type="MISSING_RULEMAKING_AUTHORITY",
-                    severity="MEDIUM",
-                    title="Журам, аргачлал батлах эрх хэмжээ орхигдсон",
-                    description=(
-                        f"«{parsed.title}» төсөлд хуулийг хэрэгжүүлэхэд шаардагдах журам, аргачлал, "
-                        "заавар батлах эрх хэмжээг аль төрийн байгууллага, албан тушаалтанд олгох нь "
-                        "тусгагдаагүй орхигдсон байна."
-                    ),
-                    missing_element="Дагаж мөрдөх журам, аргачлал батлах эрх хэмжээний заалт",
-                    recommendation=(
-                        "Хуулийг хэрэгжүүлэх нарийвчилсан журам, аргачлал шаардлагатай харилцаа бүрд "
-                        "Засгийн газар эсхүл асуудал эрхэлсэн Засгийн газрын гишүүн батлах эрх хэмжээг "
-                        "тодорхой тусгах; шаардлагагүй бол үндэслэлд тайлбарлах."
-                    ),
-                    legal_basis="Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйл",
-                    disclaimer=PRELIMINARY_DISCLAIMER_MN,
-                    verbatim_source_text=excerpt,
-                    source_url=KHTTKH_SOURCE_URL,
-                )
+            has_any_rulemaking = bool(explicit_rulemaking_provs) or (
+                bool(RULEMAKING_MENTION_RE.search(combined))
+                and bool(RULEMAKING_ACTION_RE.search(combined))
+                and bool(RULEMAKING_AUTHORITY_RE.search(combined))
+                and ambiguous_rulemaking_prov is None
             )
 
-        # 4. MISSING_TRANSITIONAL_EFFECTIVE
+            if ambiguous_rulemaking_prov is not None:
+                basis = (
+                    "Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйл; "
+                    "Захиргааны ерөнхий хуулийн захиргааны хэм хэмжээний акт батлах эрх хэмжээний зарчим"
+                )
+                basis_url = _legal_basis_url_for(basis)
+                findings.append(
+                    LegalGapFinding(
+                        gap_type="MISSING_RULEMAKING_AUTHORITY",
+                        severity="HIGH",
+                        title="Журам, аргачлал батлах эрх хэмжээг хэн хэрэгжүүлэх нь тодорхойгүй",
+                        description=(
+                            f"Төслийн {ambiguous_rulemaking_prov.provision_code} дахь хэсэг/заалтад журам, "
+                            "аргачлалаар зохицуулах ишлэл орсон боловч уг захиргааны хэм хэмжээний актыг "
+                            "аль эрх бүхий этгээд (Засгийн газар, сайд, эсхүл төрийн захиргааны төв байгууллага) "
+                            "батлах эрх хэмжээг тодорхой заагаагүй байна."
+                        ),
+                        missing_element="Журам, аргачлал батлах эрх бүхий субьектийн тодорхойлолт",
+                        recommendation=(
+                            f"Төслийн {ambiguous_rulemaking_prov.provision_code} дахь заалтад "
+                            "«... журмыг Засгийн газар / ... асуудал эрхэлсэн Засгийн газрын гишүүн батална» "
+                            "гэж батлах эрх бүхий этгээдийг шууд нэрлэн томьёолох."
+                        ),
+                        legal_basis=basis,
+                        disclaimer=PRELIMINARY_DISCLAIMER_MN,
+                        verbatim_source_text=ambiguous_rulemaking_prov.raw_text.strip(),
+                        source_url=basis_url,
+                        legal_basis_url=basis_url,
+                        matched_act_url="",
+                    )
+                )
+            elif not has_any_rulemaking:
+                excerpt = self._pick_verbatim_excerpt(parsed, full_text, RULEMAKING_MENTION_RE, prefer_last=False)
+                basis = "Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйл"
+                basis_url = _legal_basis_url_for(basis)
+                findings.append(
+                    LegalGapFinding(
+                        gap_type="MISSING_RULEMAKING_AUTHORITY",
+                        severity="MEDIUM",
+                        title="Журам, аргачлал батлах эрх хэмжээ орхигдсон",
+                        description=(
+                            f"«{parsed.title}» төсөлд хуулийг хэрэгжүүлэхэд шаардагдах журам, аргачлал, "
+                            "заавар батлах эрх хэмжээг аль төрийн байгууллага, албан тушаалтанд олгох нь "
+                            "тусгагдаагүй орхигдсон байна."
+                        ),
+                        missing_element="Дагаж мөрдөх журам, аргачлал батлах эрх хэмжээний заалт",
+                        recommendation=(
+                            "Хуулийг хэрэгжүүлэх нарийвчилсан журам, аргачлал шаардлагатай харилцаа бүрд "
+                            "Засгийн газар эсхүл асуудал эрхэлсэн Засгийн газрын гишүүн батлах эрх хэмжээг "
+                            "тодорхой тусгах; шаардлагагүй бол үндэслэлд тайлбарлах."
+                        ),
+                        legal_basis=basis,
+                        disclaimer=PRELIMINARY_DISCLAIMER_MN,
+                        verbatim_source_text=excerpt,
+                        source_url=basis_url,
+                        legal_basis_url=basis_url,
+                        matched_act_url="",
+                    )
+                )
+
+        # 4. MISSING_TRANSITIONAL_EFFECTIVE (applies to both standalone and amendment bills)
         has_effective = bool(EFFECTIVE_DATE_RE.search(combined))
         has_transitional = bool(TRANSITIONAL_RE.search(combined))
         introduces_new_regime = bool(NEW_REGIME_RE.search(combined))
@@ -407,6 +494,11 @@ class LegalGapDetector:
                     "шилжилтийн зохицуулалт орхигдсон байна."
                 )
                 sev = "MEDIUM"
+            basis = (
+                "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3, 28.8.6 дахь заалт; "
+                "Аргачлалын 3.6.6"
+            )
+            basis_url = _legal_basis_url_for(basis)
             findings.append(
                 LegalGapFinding(
                     gap_type="MISSING_TRANSITIONAL_EFFECTIVE",
@@ -419,41 +511,48 @@ class LegalGapDetector:
                         "«Хууль хүчин төгөлдөр болох» зүйлийг нэмж, «Энэ хуулийг ... оны ... дугаар сарын "
                         "...-ны өдрөөс эхлэн дагаж мөрдөнө.» гэж тодорхой тусгах."
                     ),
-                    legal_basis=(
-                        "Хууль тогтоомжийн тухай хуулийн 28 дугаар зүйлийн 28.3, 28.8.6 дахь заалт; "
-                        "Аргачлалын 3.6.6"
-                    ),
+                    legal_basis=basis,
                     disclaimer=PRELIMINARY_DISCLAIMER_MN,
                     verbatim_source_text=excerpt,
-                    source_url=KHTTKH_SOURCE_URL,
+                    source_url=basis_url,
+                    legal_basis_url=basis_url,
+                    matched_act_url="",
                 )
             )
 
-        # 5. MISSING_COMPANION_AMENDMENT
-        has_companion_mention = bool(COMPANION_MENTION_RE.search(combined))
-        has_new_regime_trigger = bool(PERMIT_FEE_SANCTION_RE.search(combined))
+        # 5. MISSING_COMPANION_AMENDMENT (applies to both standalone and amendment bills)
+        has_companion_mention = bool(COMPANION_MENTION_RE.search(body_only))
+        has_new_regime_trigger = bool(PERMIT_FEE_SANCTION_RE.search(body_only))
         draft_norm_title = normalize_term(parsed.title)
+        parent_norm_title = _extract_parent_law_norm(parsed.title) if amendment_mode else ""
+        excluded_norms = {n for n in (draft_norm_title, parent_norm_title) if n}
+
         referenced_laws = [
             e.name
             for e in parsed.entities
-            if e.entity_type == "REFERENCED_LAW" and normalize_term(e.name) != draft_norm_title
+            if e.entity_type == "REFERENCED_LAW" and normalize_term(e.name) not in excluded_norms
         ]
         if not referenced_laws:
-            for ref in LAW_REF_RE.findall(combined):
+            for ref in LAW_REF_RE.findall(body_only):
                 cleaned_ref = re.sub(r"\s+", " ", ref).strip()
                 cleaned_ref = re.sub(r"\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?$", " тухай хууль", cleaned_ref)
-                if normalize_term(cleaned_ref) != draft_norm_title and cleaned_ref not in referenced_laws:
+                if normalize_term(cleaned_ref) not in excluded_norms and cleaned_ref not in referenced_laws:
                     referenced_laws.append(cleaned_ref)
 
         if not has_companion_mention and (has_new_regime_trigger or referenced_laws):
             trigger_pattern = PERMIT_FEE_SANCTION_RE if has_new_regime_trigger else LAW_REF_RE
             excerpt = self._pick_verbatim_excerpt(parsed, full_text, trigger_pattern, prefer_last=False)
-            target_url = KHTTKH_SOURCE_URL
+            matched_url = ""
             if referenced_laws:
-                target_url = resolve_verified_legalinfo_url(referenced_laws[0])
-            elif "зөвшөөрөл" in combined.lower():
-                target_url = VERIFIED_LEGALINFO_URLS["зөвшөөрөл, мэдэгдлийн тухай хууль"]
+                matched_url = resolve_verified_legalinfo_url(referenced_laws[0])
+            elif "зөвшөөрөл" in body_only.lower():
+                matched_url = VERIFIED_LEGALINFO_URLS["зөвшөөрөл, мэдэгдлийн тухай хууль"]
 
+            basis = (
+                "Хууль тогтоомжийн тухай хуулийн 16 дугаар зүйлийн 16.3, "
+                "40 дүгээр зүйлийн 40.1.4 дэх заалт"
+            )
+            basis_url = _legal_basis_url_for(basis)
             ref_note = (
                 f" ({', '.join(referenced_laws[:3])} зэрэг хуультай холбогдсон)"
                 if referenced_laws
@@ -478,17 +577,133 @@ class LegalGapDetector:
                         "бүрдэлд дагалдах хуулиудад нэмэлт, өөрчлөлт оруулах тухай хуулийн төслүүдийг "
                         "хамт боловсруулж, тус бүрд нь дагаж мөрдөх хугацааны зүйл тусгах."
                     ),
-                    legal_basis=(
-                        "Хууль тогтоомжийн тухай хуулийн 16 дугаар зүйлийн 16.3, "
-                        "40 дүгээр зүйлийн 40.1.4 дэх заалт"
-                    ),
+                    legal_basis=basis,
                     disclaimer=PRELIMINARY_DISCLAIMER_MN,
                     verbatim_source_text=excerpt,
-                    source_url=target_url,
+                    source_url=matched_url or basis_url,
+                    legal_basis_url=basis_url,
+                    matched_act_url=matched_url,
                 )
             )
 
         return findings
+
+    async def analyze_with_llm(
+        self,
+        parsed: ParsedActResult,
+        auditor: Any = None,
+        max_items: int = 5,
+        full_text: str = "",
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """Validate candidate gaps and enrich missing-clause explanations via fast LLM."""
+        base_findings = self.analyze(parsed, full_text=full_text)
+        warnings: list[str] = []
+        if not base_findings:
+            return ([], warnings)
+
+        limited = base_findings[: max(1, max_items)] if max_items > 0 else base_findings
+        result_dicts = [f.to_dict() for f in limited]
+
+        client = (getattr(auditor, "client", None) or getattr(auditor, "_client", None)) if auditor is not None else None
+        if client is None:
+            if auditor is not None:
+                msg = (
+                    "Цоорхойн LLM баталгаажуулалт хийгдсэнгүй (API client тохируулаагүй тул "
+                    "дүрэмд суурилсан үр дүн буцаалаа)."
+                )
+                logger.warning(msg)
+                warnings.append(msg)
+                if hasattr(auditor, "record_warning"):
+                    auditor.record_warning(msg)
+            return (result_dicts, warnings)
+
+        fast_model = (
+            getattr(auditor, "fast_model", None)
+            or os.getenv("LLM_FAST_MODEL")
+            or getattr(auditor, "model", None)
+            or "google/gemini-2.5-flash-lite"
+        )
+        fallback_model = getattr(auditor, "fallback_model", None) or ""
+        candidate_models: list[str] = [fast_model]
+        if fallback_model and fallback_model not in candidate_models and getattr(auditor, "ai_mode", "cloud") == "cloud":
+            candidate_models.append(fallback_model)
+        provisions_text = "\n".join(
+            f"[{p.provision_code}] {p.raw_text}" for p in parsed.provisions[:20] if p.raw_text.strip()
+        )[:3200]
+        if not provisions_text and full_text:
+            provisions_text = full_text[:3200]
+
+        system_prompt = (
+            "Та бол Монгол Улсын УИХ-ын Тамгын газрын хуулийн төслийн бүтцийн шинжээч юм. "
+            "Өгөгдсөн хуулийн төслийн эх баримтад тулгуурлан урьдчилсан цоорхой (gap) жагсаалтыг "
+            "шалгаж, ХТтХ 16.3, 28.3, 28.8.6, 29, 30 дугаар зүйлд нийцүүлэн тайлбар ба зөвлөмжийг "
+            "оновчтой тодотгоно уу. Зөвхөн JSON объект буцаана уу: "
+            '{"gaps": [{"gap_type": "...", "is_valid": true, "severity": "HIGH|MEDIUM|LOW", '
+            '"title": "...", "description": "...", "recommendation": "..."}]}'
+        )
+        user_prompt = (
+            f"Хуулийн төслийн нэр: {parsed.title}\n"
+            f"Нэмэлт, өөрчлөлтийн төсөл эсэх: {'Тийм' if is_amendment_bill(parsed, full_text) else 'Үгүй'}\n\n"
+            f"Төслийн эх заалтууд:\n{provisions_text or parsed.title}\n\n"
+            f"Шалгах цоорхойн жагсаалт:\n{json.dumps(result_dicts, ensure_ascii=False)}"
+        )
+
+        last_exc: Optional[Exception] = None
+        last_model = fast_model
+        for try_model in candidate_models:
+            last_model = try_model
+            try:
+                resp = await client.chat.completions.create(
+                    model=try_model,
+                    temperature=0.1,
+                    max_tokens=1500,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    response_format={"type": "json_object"},
+                    timeout=45.0,
+                )
+                if hasattr(auditor, "record_usage"):
+                    auditor.record_usage(resp, tier="tier1")
+                raw_content = resp.choices[0].message.content or "{}"
+                cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE)
+                payload = json.loads(cleaned_json)
+                llm_gaps = payload.get("gaps") if isinstance(payload, dict) else None
+                if not isinstance(llm_gaps, list):
+                    raise ValueError("LLM gap response missing 'gaps' list")
+
+                by_type = {str(item.get("gap_type") or ""): item for item in llm_gaps if isinstance(item, dict)}
+                refined: list[dict[str, str]] = []
+                for base_item in result_dicts:
+                    gtype = base_item["gap_type"]
+                    update = by_type.get(gtype)
+                    if update is None:
+                        refined.append(base_item)
+                        continue
+                    if update.get("is_valid") is False:
+                        continue
+                    merged = dict(base_item)
+                    if isinstance(update.get("title"), str) and update["title"].strip():
+                        merged["title"] = update["title"].strip()
+                    if isinstance(update.get("description"), str) and update["description"].strip():
+                        merged["description"] = update["description"].strip()
+                    if isinstance(update.get("recommendation"), str) and update["recommendation"].strip():
+                        merged["recommendation"] = update["recommendation"].strip()
+                    sev = str(update.get("severity") or "").upper().strip()
+                    if sev in {"HIGH", "MEDIUM", "LOW"}:
+                        merged["severity"] = sev
+                    refined.append(merged)
+                return (refined, warnings)
+            except Exception as exc:
+                last_exc = exc
+
+        msg = f"Цоорхойн LLM баталгаажуулалт амжилтгүй боллоо ({last_model}): {last_exc}"
+        logger.warning(msg)
+        warnings.append(msg)
+        if hasattr(auditor, "record_warning"):
+            auditor.record_warning(msg, is_fallback=True)
+        return (result_dicts, warnings)
 
     async def analyze_with_optional_llm(
         self,

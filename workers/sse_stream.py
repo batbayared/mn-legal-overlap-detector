@@ -41,14 +41,17 @@ def _build_event_payload(job_id: str, job: dict[str, Any]) -> dict[str, Any]:
 async def stream_audit_job_events(
     job_store: Any,
     job_id: str,
-    poll_interval: float = 0.25,
+    poll_interval: float = 0.5,
     timeout_seconds: float = 300.0,
-    emit_heartbeats: bool = False,
+    emit_heartbeats: bool = True,
+    heartbeat_interval: float = 10.0,
 ) -> AsyncIterator[str]:
     """Poll job state cleanly and yield `data: {...}\\n\\n` SSE events until terminal state."""
     start = time.monotonic()
+    last_emit = start
     last_snapshot: Optional[tuple[Any, ...]] = None
     interval = max(0.01, float(poll_interval))
+    hb_interval = max(0.1, float(heartbeat_interval))
 
     while True:
         job = await asyncio.to_thread(job_store.get_job, job_id)
@@ -75,13 +78,16 @@ async def stream_audit_job_events(
             job.get("error_text"),
         )
 
+        now = time.monotonic()
         if snapshot != last_snapshot or status in TERMINAL_JOB_STATUSES:
             last_snapshot = snapshot
+            last_emit = now
             yield format_sse_event(_build_event_payload(job_id, job))
             if status in TERMINAL_JOB_STATUSES:
                 return
-        elif emit_heartbeats:
-            yield ": keep-alive\n\n"
+        elif emit_heartbeats and (now - last_emit) >= hb_interval:
+            last_emit = now
+            yield ": keepalive\n\n"
 
         if (time.monotonic() - start) >= timeout_seconds:
             yield format_sse_event(

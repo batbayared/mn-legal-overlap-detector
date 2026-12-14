@@ -4,9 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Монгол Улсын Хууль Тогтоомжийн Давхардал Илрүүлэх AI Систем</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -158,6 +155,9 @@
         </span>
       </div>
 
+      <!-- LLM / Heuristic Fallback Warning Banner -->
+      <div class="llm-warning-banner" id="llm-warning-banner" role="alert" style="display:none;"></div>
+
       <section class="kpi-grid" id="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">Шалгасан заалт</div>
@@ -201,11 +201,29 @@
           </button>
         </div>
 
-        <div class="export-actions">
-          <button type="button" class="btn btn-export" id="export-mns-docx-btn" disabled>📄 MNS 5140-2021 .docx</button>
-          <button type="button" class="btn btn-export" id="export-mns-pdf-btn" disabled>📕 MNS 5140-2021 .pdf</button>
-          <button type="button" class="btn btn-export" id="export-redline-docx-btn" disabled>🖍️ Redline .docx</button>
-          <button type="button" class="btn btn-secondary" id="download-json-btn" disabled>⬇️ JSON татах</button>
+        <div class="export-panel">
+          <div class="export-meta-inputs">
+            <input
+              type="text"
+              id="export-org-name"
+              class="text-input export-meta-input"
+              placeholder="Байгууллагын нэр (заавал биш)"
+              aria-label="Байгууллагын нэр"
+            />
+            <input
+              type="text"
+              id="export-reg-no"
+              class="text-input export-meta-input export-reg-input"
+              placeholder="Бүртгэлийн № (заавал биш)"
+              aria-label="Бүртгэлийн дугаар"
+            />
+          </div>
+          <div class="export-actions">
+            <button type="button" class="btn btn-export" id="export-mns-docx-btn" disabled>📄 MNS 5140-2021 .docx</button>
+            <button type="button" class="btn btn-export" id="export-mns-pdf-btn" disabled>📕 MNS 5140-2021 .pdf</button>
+            <button type="button" class="btn btn-export" id="export-redline-docx-btn" disabled>🖍️ Redline .docx</button>
+            <button type="button" class="btn btn-secondary" id="download-json-btn" disabled>⬇️ JSON татах</button>
+          </div>
         </div>
       </section>
 
@@ -354,6 +372,34 @@
           </div>
         </div>
       </div>
+
+      <!-- Admin Users Management Card (visible only to admin) -->
+      <section class="card section-card admin-users-card" id="admin-users-card" style="display:none; margin-bottom: 20px;">
+        <div class="section-head">
+          <div>
+            <h2>👥 Admin Хэрэглэгчид (Хандалтын удирдлага)</h2>
+            <p class="section-sub">Системийн хэрэглэгч үүсгэх, эрх (reader / lawyer / admin) болон идэвхтэй төлөв өөрчлөх</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="refresh-users-btn">🔄 Шинэчлэх</button>
+        </div>
+
+        <form id="create-user-form" class="admin-user-form">
+          <input type="text" id="new-user-username" class="text-input" placeholder="Хэрэглэгчийн нэр" required />
+          <input type="email" id="new-user-email" class="text-input" placeholder="И-мэйл (заавал биш)" />
+          <input type="password" id="new-user-password" class="text-input" placeholder="Нууц үг" required />
+          <select id="new-user-role" class="select-input">
+            <option value="reader">reader (Уншигч)</option>
+            <option value="lawyer" selected>lawyer (Хуульч)</option>
+            <option value="admin">admin (Админ)</option>
+          </select>
+          <input type="number" id="new-user-quota" class="text-input" value="200" min="1" max="100000" placeholder="Квот" />
+          <button type="submit" class="btn btn-primary" id="create-user-btn">➕ Хэрэглэгч нэмэх</button>
+        </form>
+
+        <div id="admin-users-container" class="data-table-wrap">
+          <div class="empty-state">Хэрэглэгчдийн жагсаалт ачаалж байна...</div>
+        </div>
+      </section>
 
       <section class="card laws-panel">
         <div class="laws-header">

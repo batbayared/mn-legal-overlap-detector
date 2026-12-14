@@ -50,7 +50,7 @@ run_pg_dump() {
   if command -v pg_dump >/dev/null 2>&1; then
     pg_dump --dbname="$DATABASE_URL" --format=custom --compress=9 --no-owner --no-privileges --file="$out_file"
   elif command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "$DOCKER_CONTAINER"; then
-    docker exec "$DOCKER_CONTAINER" pg_dump --dbname="postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db" --format=custom --compress=9 --no-owner --no-privileges > "$out_file"
+    docker exec -e PG_TARGET_URL="$DATABASE_URL" "$DOCKER_CONTAINER" sh -c 'pg_dump --dbname="$PG_TARGET_URL" --format=custom --compress=9 --no-owner --no-privileges' > "$out_file"
   else
     echo "ERROR: Neither local pg_dump nor running Docker container '$DOCKER_CONTAINER' is available." >&2
     exit 3
@@ -62,7 +62,7 @@ run_pg_restore() {
   if command -v pg_restore >/dev/null 2>&1; then
     pg_restore --dbname="$DATABASE_URL" --clean --if-exists --no-owner --no-privileges "$dump_file"
   elif command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' | grep -qx "$DOCKER_CONTAINER"; then
-    docker exec -i "$DOCKER_CONTAINER" pg_restore --dbname="postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db" --clean --if-exists --no-owner --no-privileges < "$dump_file"
+    docker exec -i -e PG_TARGET_URL="$DATABASE_URL" "$DOCKER_CONTAINER" sh -c 'pg_restore --dbname="$PG_TARGET_URL" --clean --if-exists --no-owner --no-privileges' < "$dump_file"
   else
     echo "ERROR: Neither local pg_restore nor running Docker container '$DOCKER_CONTAINER' is available." >&2
     exit 3

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import re
 from typing import Any, Literal, Optional, cast
@@ -11,6 +13,9 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from mn_legal_overlap_mvp import CandidateOverlap
+
+logger = logging.getLogger(__name__)
+DEFAULT_CLOUD_FAST_MODEL = "google/gemini-2.5-flash-lite"
 
 OverlapType = Literal[
     "EXACT_DUPLICATE",
@@ -64,7 +69,8 @@ SYSTEM_PROMPT = """Та бол Монгол Улсын Улсын Их Хурл�
 - NONE: NO_OVERLAP үед.
 
 Заавал баримтлах хатуу дүрэм:
-- Хариултаа зөвхөн JSON форматаар, Монгол хэлээр (кирилл үсгээр) өг.
+- Хариултаа зөвхөн дараах 6 түлхүүртэй JSON объект форматаар, Монгол хэлээр (кирилл үсгээр) өг:
+  `{"overlap_type": "...", "severity": "...", "confidence": 0.85, "violated_law_article": "...", "legal_reasoning": "...", "suggested_draft_revision": "..."}`
 - `violated_law_article` талбарт ЗААВАЛ хэрэглэгчийн мессежид өгөгдсөн ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН нэр болон заалтын дугаарыг яг таг бич (зүйл, хэсэг, заалтыг зөв ялгана уу). Өөр ямар нэг хуулийн нэрийг зохиож бүү бич.
 - `suggested_draft_revision` талбарт:
   - NORM_CONTRADICTION үед зөрчилтэй буюу хууль бус БҮХ хэсгийг (буруу хугацаа болон зөвшөөрөлгүй үйл ажиллагааг зөвшөөрсөн заалт зэргийг бүгдийг) бүрэн устгаж, хүчин төгөлдөр хуульд нийцүүлсэн ишлэл эсвэл зөв найруулгаар бүрэн соль.
@@ -134,16 +140,13 @@ def sanitize_llm_result(result: LegalAuditResult, candidate: CandidateOverlap) -
             )
             break
 
-    # Catch leftover unlawful/contradicting phrases in NORM_CONTRADICTION revisions
+    # Catch leftover opposing-polarity phrases in NORM_CONTRADICTION revisions
     if result.overlap_type == "NORM_CONTRADICTION":
         rev_l = revision.lower()
-        if ("зөвшөөрөлгүй" in rev_l and "зөвшөөрнө" in rev_l) or (
-            "3 хоног" in rev_l and "10 өдөр" in candidate.matched_raw_text.lower()
-        ):
+        if ("зөвшөөрөлгүй" in rev_l and "зөвшөөрнө" in rev_l) or not revision:
             revision = (
-                f"{candidate.draft_provision_code}. Зөвшөөрөл олгох хугацаа болон нөхцөлийг "
-                f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д нийцүүлэн мөрдөж, "
-                "тусгай зөвшөөрөлгүйгээр зөвшөөрөлтэй үйл ажиллагаа эрхлэхийг хориглоно."
+                f"{candidate.draft_provision_code}. Энэ заалтын хэм хэмжээ, хугацаа болон нөхцөлийг "
+                f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д нийцүүлэн мөрдөнө."
             )
 
     # Catch meta-commentary or echoed context headers instead of paste-ready statutory wording
@@ -288,8 +291,76 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
     )
 
 
+_VALID_OVERLAP_TYPES = {
+    "EXACT_DUPLICATE",
+    "MANDATE_OVERLAP",
+    "NORM_CONTRADICTION",
+    "TERM_CONFLICT",
+    "NO_OVERLAP",
+}
+_VALID_SEVERITIES = {"HIGH", "MEDIUM", "LOW", "NONE"}
+
+
+def _parse_json_payload(raw_text: str) -> dict[str, Any]:
+    """Strip markdown code fences / prose wrappers and parse a JSON object payload."""
+    cleaned = (raw_text or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            raise ValueError(f"LLM response is not valid JSON object: {cleaned[:160]}")
+        parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM JSON payload must be an object")
+    return parsed
+
+
+def _coerce_audit_result(payload: dict[str, Any], candidate: CandidateOverlap) -> LegalAuditResult:
+    """Coerce common LLM JSON field formatting quirks and validate via LegalAuditResult."""
+    data = dict(payload)
+    otype = str(data.get("overlap_type") or "NO_OVERLAP").strip().upper().replace(" ", "_")
+    if otype not in _VALID_OVERLAP_TYPES:
+        otype = "NO_OVERLAP"
+    data["overlap_type"] = otype
+
+    sev = str(data.get("severity") or "").strip().upper()
+    if sev not in _VALID_SEVERITIES:
+        sev = "NONE" if otype == "NO_OVERLAP" else "MEDIUM"
+    if otype == "NO_OVERLAP":
+        sev = "NONE"
+    data["severity"] = sev
+
+    raw_conf = data.get("confidence", 0.75)
+    try:
+        conf = float(raw_conf)
+    except (TypeError, ValueError):
+        conf = 0.75
+    if 1.0 < conf <= 100.0:
+        conf = conf / 100.0
+    data["confidence"] = max(0.0, min(1.0, conf))
+
+    default_citation = f"{candidate.matched_act_title}, {candidate.matched_provision_code}"
+    data["violated_law_article"] = str(data.get("violated_law_article") or default_citation).strip() or default_citation
+    data["legal_reasoning"] = str(data.get("legal_reasoning") or "").strip() or (
+        "Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлийн хүрээнд харьцуулсан дүгнэлт."
+    )
+    default_rev = (
+        "Өөрчлөлт оруулах шаардлагагүй."
+        if otype == "NO_OVERLAP"
+        else (
+            f"{candidate.draft_provision_code}. Энэ харилцааг {candidate.matched_act_title}-ийн "
+            f"{candidate.matched_provision_code}-д заасны дагуу зохицуулна."
+        )
+    )
+    data["suggested_draft_revision"] = str(data.get("suggested_draft_revision") or default_rev).strip() or default_rev
+
+    return LegalAuditResult.model_validate(data)
+
+
 class LegislativeOverlapAuditor:
-    """Async OpenRouter Legislative Auditor using strict Pydantic JSON schema outputs."""
+    """Async 2-tier OpenRouter/vLLM Legislative Auditor with loud fallback tracking."""
 
     def __init__(
         self,
@@ -298,6 +369,8 @@ class LegislativeOverlapAuditor:
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
         ai_mode: Optional[str] = None,
+        fast_model: Optional[str] = None,
+        use_two_tier: bool = True,
     ) -> None:
         from ai.runtime_provider import assert_zero_egress_url, resolve_ai_runtime
 
@@ -311,7 +384,12 @@ class LegislativeOverlapAuditor:
         self.base_url = (base_url or runtime.llm_base_url).rstrip("/")
         assert_zero_egress_url(self.base_url, self.ai_mode)
         self.model: str = model or runtime.llm_model
+        if self.ai_mode == "onprem":
+            self.fast_model: str = (fast_model or self.model).strip()
+        else:
+            self.fast_model = (fast_model or os.getenv("LLM_FAST_MODEL") or DEFAULT_CLOUD_FAST_MODEL).strip()
         self.fallback_model: str = fallback_model or runtime.fallback_model
+        self.use_two_tier: bool = bool(use_two_tier)
         if self.ai_mode == "onprem":
             self.api_key = (api_key or os.getenv("ONPREM_LLM_API_KEY") or "onprem-local-key").strip()
         else:
@@ -319,73 +397,198 @@ class LegislativeOverlapAuditor:
         self._client: Optional[AsyncOpenAI] = (
             AsyncOpenAI(api_key=self.api_key, base_url=self.base_url) if self.api_key else None
         )
-
-    def _build_json_schema(self) -> dict[str, Any]:
-        schema = LegalAuditResult.model_json_schema()
-        schema["additionalProperties"] = False
-        return {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "LegalAuditResult",
-                "strict": True,
-                "schema": schema,
-            },
+        self.last_warnings: list[str] = []
+        self.usage_stats: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "model_calls": 0,
+            "tier1_calls": 0,
+            "tier2_calls": 0,
+            "fallback_count": 0,
         }
 
-    async def audit_pair(self, candidate: CandidateOverlap, use_llm: bool = True) -> dict[str, Any]:
-        """Audit a single candidate pair and return merged finding dictionary."""
-        used_model = "heuristic"
-        result: LegalAuditResult
+    @property
+    def client(self) -> Optional[AsyncOpenAI]:
+        """Expose configured AsyncOpenAI client for downstream AI analyzers/generators."""
+        return self._client
 
-        if not use_llm or self._client is None:
-            result = heuristic_audit(candidate)
-        elif is_valid_cross_reference(candidate.draft_raw_text):
-            result = sanitize_llm_result(heuristic_audit(candidate), candidate)
-            used_model = "rule-crossref-guard"
-        else:
-            sim_tier = "Маш өндөр" if candidate.cosine_similarity >= 0.85 else ("Өндөр" if candidate.cosine_similarity >= 0.75 else "Дунд")
-            user_prompt = (
-                f"### ХУУЛИЙН ТӨСЛИЙН ЗААЛТ ({candidate.draft_provision_code})\n"
-                f"Бүлэг/Зүйлийн гарчиг: {candidate.draft_article_title}\n"
-                f"Агуулга: {candidate.draft_contextual_text}\n\n"
-                f"### ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН ЗААЛТ ({candidate.matched_act_title} — {candidate.matched_provision_code})\n"
-                f"Зүйлийн гарчиг: {candidate.matched_article_title}\n"
-                f"Агуулга: {candidate.matched_contextual_text}\n\n"
-                f"### ХОЛБООСЫН ТӨЛӨВ\n"
-                f"- Утгын ойролцоо байдал: {sim_tier}\n"
-                f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n\n"
-                "Дээрх хоёр заалтыг Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлээр шинжилж JSON хариу өг."
+    @client.setter
+    def client(self, value: Optional[AsyncOpenAI]) -> None:
+        self._client = value
+
+    def record_usage(self, resp: Any, tier: str = "tier1") -> None:
+        """Accumulate prompt/completion token counts and per-tier call counters."""
+        self.usage_stats["model_calls"] = int(self.usage_stats.get("model_calls", 0)) + 1
+        if tier == "tier1":
+            self.usage_stats["tier1_calls"] = int(self.usage_stats.get("tier1_calls", 0)) + 1
+        elif tier == "tier2":
+            self.usage_stats["tier2_calls"] = int(self.usage_stats.get("tier2_calls", 0)) + 1
+
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            p_tok = getattr(usage, "prompt_tokens", 0) or 0
+            c_tok = getattr(usage, "completion_tokens", 0) or 0
+            if isinstance(usage, dict):
+                p_tok = usage.get("prompt_tokens", 0) or 0
+                c_tok = usage.get("completion_tokens", 0) or 0
+            self.usage_stats["prompt_tokens"] = int(self.usage_stats.get("prompt_tokens", 0)) + int(p_tok)
+            self.usage_stats["completion_tokens"] = int(self.usage_stats.get("completion_tokens", 0)) + int(c_tok)
+
+    def record_warning(self, message: str, is_fallback: bool = False) -> None:
+        """Log and store a non-silent warning message."""
+        logger.warning(message)
+        self.last_warnings.append(message)
+        if is_fallback:
+            self.usage_stats["fallback_count"] = int(self.usage_stats.get("fallback_count", 0)) + 1
+
+    async def _invoke_model(
+        self,
+        model_name: str,
+        user_prompt: str,
+        candidate: CandidateOverlap,
+        tier: str,
+    ) -> LegalAuditResult:
+        resp = await cast(Any, self._client).chat.completions.create(
+            model=model_name,
+            temperature=0.1,
+            max_tokens=1500,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            timeout=45.0,
+        )
+        self.record_usage(resp, tier=tier)
+        raw_content = resp.choices[0].message.content or ""
+        payload = _parse_json_payload(raw_content)
+        return _coerce_audit_result(payload, candidate)
+
+    async def _audit_pair_internal(
+        self,
+        candidate: CandidateOverlap,
+        use_llm: bool = True,
+        use_two_tier: Optional[bool] = None,
+    ) -> tuple[LegalAuditResult, str, Optional[str], str]:
+        if not use_llm:
+            return (heuristic_audit(candidate), "heuristic_fallback", None, "heuristic")
+
+        if self._client is None:
+            warn = (
+                f"LLM клиент тохируулаагүй тул ({candidate.draft_provision_code}) заалтад "
+                "heuristic_fallback ашиглалаа."
             )
+            self.record_warning(warn, is_fallback=True)
+            return (heuristic_audit(candidate), "heuristic_fallback", warn, "heuristic-fallback")
 
-            parsed_result: Optional[LegalAuditResult] = None
-            for model_name in [self.model, self.fallback_model]:
-                if not model_name:
-                    continue
-                try:
-                    resp = await cast(Any, self._client.chat.completions).create(
-                        model=model_name,
-                        temperature=0.1,
-                        messages=[
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        response_format=self._build_json_schema(),
-                        timeout=45.0,
+        if is_valid_cross_reference(candidate.draft_raw_text):
+            return (sanitize_llm_result(heuristic_audit(candidate), candidate), "llm", None, "rule-crossref-guard")
+
+        sim_tier = (
+            "Маш өндөр"
+            if candidate.cosine_similarity >= 0.85
+            else ("Өндөр" if candidate.cosine_similarity >= 0.75 else "Дунд")
+        )
+        user_prompt = (
+            f"### ХУУЛИЙН ТӨСЛИЙН ЗААЛТ ({candidate.draft_provision_code})\n"
+            f"Бүлэг/Зүйлийн гарчиг: {candidate.draft_article_title}\n"
+            f"Агуулга: {candidate.draft_contextual_text}\n\n"
+            f"### ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН ЗААЛТ ({candidate.matched_act_title} — {candidate.matched_provision_code})\n"
+            f"Зүйлийн гарчиг: {candidate.matched_article_title}\n"
+            f"Агуулга: {candidate.matched_contextual_text}\n\n"
+            f"### ХОЛБООСЫН ТӨЛӨВ\n"
+            f"- Утгын ойролцоо байдал: {sim_tier}\n"
+            f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n\n"
+            "Дээрх хоёр заалтыг Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлээр шинжилж JSON хариу өг."
+        )
+
+        two_tier_enabled = self.use_two_tier if use_two_tier is None else use_two_tier
+        can_two_tier = (
+            two_tier_enabled
+            and self.ai_mode == "cloud"
+            and bool(self.fast_model)
+            and bool(self.model)
+            and self.fast_model != self.model
+        )
+
+        errors: list[str] = []
+        warning_msg: Optional[str] = None
+
+        if can_two_tier:
+            tier1_result: Optional[LegalAuditResult] = None
+            try:
+                tier1_result = await self._invoke_model(self.fast_model, user_prompt, candidate, tier="tier1")
+            except Exception as exc:
+                errors.append(f"{self.fast_model}: {exc}")
+
+            if tier1_result is not None:
+                if tier1_result.overlap_type != "NO_OVERLAP" and tier1_result.severity in {"HIGH", "MEDIUM"}:
+                    verify_prompt = (
+                        f"{user_prompt}\n\n"
+                        f"### ЭХНИЙ ШАТНЫ ДҮГНЭЛТ ({self.fast_model})\n"
+                        f"Ангилал: {tier1_result.overlap_type} ({tier1_result.severity})\n"
+                        f"Зүйл/ишлэл: {tier1_result.violated_law_article}\n"
+                        f"Үндэслэл: {tier1_result.legal_reasoning}\n"
+                        "Энэхүү урьдчилсан дүгнэлтийг нягталж, эцсийн нарийвчилсан JSON дүгнэлт ба томьёоллыг гарга."
                     )
-                    raw_content = resp.choices[0].message.content or ""
-                    # Strip markdown code fences if a provider wrapped JSON
-                    cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE)
-                    parsed_result = LegalAuditResult.model_validate_json(cleaned_json)
-                    used_model = model_name
-                    break
-                except Exception:
-                    continue
+                    for model_name in [self.model, self.fallback_model]:
+                        if not model_name:
+                            continue
+                        try:
+                            tier2_result = await self._invoke_model(model_name, verify_prompt, candidate, tier="tier2")
+                            return (sanitize_llm_result(tier2_result, candidate), "llm", None, model_name)
+                        except Exception as exc:
+                            errors.append(f"{model_name}: {exc}")
 
-            if parsed_result is not None:
-                result = sanitize_llm_result(parsed_result, candidate)
-            else:
-                result = heuristic_audit(candidate)
-                used_model = "heuristic-fallback"
+                    warning_msg = (
+                        f"Tier-2 баталгаажуулалт амжилтгүй ({'; '.join(errors)}); "
+                        f"Tier-1 ({self.fast_model}) үр дүнг ашиглалаа."
+                    )
+                    self.record_warning(warning_msg, is_fallback=False)
+                return (sanitize_llm_result(tier1_result, candidate), "llm", warning_msg, self.fast_model)
+
+        for model_name in [self.model, self.fallback_model]:
+            if not model_name:
+                continue
+            try:
+                parsed_result = await self._invoke_model(model_name, user_prompt, candidate, tier="tier2")
+                return (sanitize_llm_result(parsed_result, candidate), "llm", None, model_name)
+            except Exception as exc:
+                errors.append(f"{model_name}: {exc}")
+
+        warning_msg = (
+            f"LLM шүүлт амжилтгүй болсон тул ({candidate.draft_provision_code}) заалтад "
+            f"heuristic_fallback ашиглалаа: {'; '.join(errors) or 'unknown error'}"
+        )
+        self.record_warning(warning_msg, is_fallback=True)
+        return (heuristic_audit(candidate), "heuristic_fallback", warning_msg, "heuristic-fallback")
+
+    async def audit_pair_detailed(
+        self,
+        candidate: CandidateOverlap,
+        use_llm: bool = True,
+        use_two_tier: Optional[bool] = None,
+    ) -> tuple[LegalAuditResult, str, Optional[str]]:
+        """Audit a candidate pair and return (LegalAuditResult, engine_used, warning_message)."""
+        result, engine_used, warning_msg, _ = await self._audit_pair_internal(
+            candidate,
+            use_llm=use_llm,
+            use_two_tier=use_two_tier,
+        )
+        return (result, engine_used, warning_msg)
+
+    async def audit_pair(
+        self,
+        candidate: CandidateOverlap,
+        use_llm: bool = True,
+        use_two_tier: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Audit a single candidate pair and return merged finding dictionary."""
+        result, engine_used, warning_msg, used_model = await self._audit_pair_internal(
+            candidate,
+            use_llm=use_llm,
+            use_two_tier=use_two_tier,
+        )
 
         return {
             "draft_provision_code": candidate.draft_provision_code,
@@ -402,6 +605,8 @@ class LegislativeOverlapAuditor:
             "combined_score": candidate.combined_score,
             "term_match": candidate.term_match,
             "auditor_model": used_model,
+            "audit_engine": engine_used,
+            "audit_warning": warning_msg,
             **result.model_dump(),
         }
 

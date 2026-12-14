@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +17,7 @@ import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from mn_legal_overlap_mvp import (
     EMBEDDING_DIM,
@@ -78,6 +82,22 @@ def _rows_to_dicts(cur: psycopg.Cursor[Any]) -> list[dict[str, Any]]:
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
+def _coerce_uuid(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _normalize_store_role(role: Optional[str]) -> str:
+    cleaned = str(role or "reader").strip().lower()
+    if not cleaned or cleaned == "viewer":
+        return "reader"
+    return cleaned
+
+
 class PostgresLegalStore:
     """PostgreSQL 16 + pgvector HNSW + tsvector GIN + pg_trgm legislative store."""
 
@@ -92,24 +112,72 @@ class PostgresLegalStore:
             )
         self.dsn = resolved
         self.ef_search = max(16, int(ef_search))
+        self._pool: Optional[ConnectionPool] = None
+        self._pool_lock = threading.Lock()
+
+    @staticmethod
+    def _configure_connection(conn: psycopg.Connection[Any]) -> None:
+        register_vector(conn)
+
+    def _get_pool(self) -> ConnectionPool:
+        if self._pool is None or self._pool.closed:
+            with self._pool_lock:
+                if self._pool is None or self._pool.closed:
+                    self._pool = ConnectionPool(
+                        conninfo=self.dsn,
+                        min_size=2,
+                        max_size=20,
+                        open=True,
+                        kwargs={},
+                        configure=self._configure_connection,
+                    )
+        return self._pool
 
     def _connect_raw(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.dsn)
 
-    def _connect(self) -> psycopg.Connection[Any]:
-        conn = psycopg.connect(self.dsn)
-        register_vector(conn)
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[psycopg.Connection[Any]]:
+        with self._get_pool().connection() as conn:
+            yield conn
+
+    def close(self) -> None:
+        """Close the lazy connection pool cleanly."""
+        with self._pool_lock:
+            if self._pool is not None:
+                self._pool.close()
+                self._pool = None
+
+    def pool_stats(self) -> dict[str, Any]:
+        """Return connection pool statistics for diagnostics and tests."""
+        with self._pool_lock:
+            if self._pool is None or self._pool.closed:
+                return {
+                    "initialized": False,
+                    "pool_min": 2,
+                    "pool_max": 20,
+                    "pool_size": 0,
+                    "pool_available": 0,
+                }
+            stats = self._pool.get_stats()
+            return {"initialized": True, **stats}
 
     def init_schema(self) -> None:
-        """Ensure PostgreSQL schema is migrated to Alembic head."""
+        """Ensure PostgreSQL schema is migrated to Alembic head (0003)."""
         with self._connect_raw() as conn, conn.cursor() as cur:
-            cur.execute("SELECT to_regclass('public.alembic_version'), to_regclass('public.audit_jobs');")
-            alembic_tbl, jobs_tbl = cur.fetchone() or (None, None)
-            if alembic_tbl and jobs_tbl:
+            cur.execute(
+                """
+                SELECT to_regclass('public.alembic_version'),
+                       to_regclass('public.audit_jobs'),
+                       to_regclass('public.revoked_tokens'),
+                       to_regclass('public.audit_runs');
+                """
+            )
+            alembic_tbl, jobs_tbl, revoked_tbl, runs_tbl = cur.fetchone() or (None, None, None, None)
+            if alembic_tbl and jobs_tbl and revoked_tbl and runs_tbl:
                 cur.execute("SELECT version_num FROM alembic_version LIMIT 1;")
                 row = cur.fetchone()
-                if row and row[0] == "0002":
+                if row and row[0] == "0003":
                     return
 
         alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
@@ -172,10 +240,13 @@ class PostgresLegalStore:
         sector: Optional[str] = None,
         status: Optional[str] = None,
         search: Optional[str] = None,
+        include_drafts: bool = False,
     ) -> list[dict[str, Any]]:
-        """List legislative acts with optional sector, status, and text search filters."""
+        """List legislative acts with optional sector, status, text search, and draft filters."""
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_drafts:
+            clauses.append("a.is_draft = FALSE")
         if sector:
             clauses.append("a.sector = %s")
             params.append(sector)
@@ -190,8 +261,8 @@ class PostgresLegalStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
             SELECT a.id::text, a.title, a.act_type, a.source_url, a.law_id, a.adopted_date,
-                   a.effective_date, a.status, a.version, a.sector, a.content_hash,
-                   a.is_draft, a.created_at::text, a.updated_at::text,
+                   a.effective_date, a.enacted_date, a.amendments_json, a.status, a.version,
+                   a.sector, a.content_hash, a.is_draft, a.created_at::text, a.updated_at::text,
                    (SELECT COUNT(*) FROM legal_provisions p WHERE p.act_id = a.id) AS provision_count,
                    (SELECT COUNT(*) FROM legal_definitions d WHERE d.act_id = a.id) AS definition_count
             FROM legal_acts a
@@ -236,39 +307,98 @@ class PostgresLegalStore:
         version: int = 1,
         sector: Optional[str] = None,
         content_hash: Optional[str] = None,
+        enacted_date: Optional[str] = None,
+        amendments: Optional[list[dict[str, Any]]] = None,
     ) -> str:
-        """Idempotently store a parsed legislative act, its provisions, definitions, and KG."""
-        act_id = str(uuid.uuid4())
+        """Idempotently store a parsed legislative act, preserving stable UUID on updates."""
         resolved_status = status or ("draft" if is_draft else "active")
+        clean_law_id = law_id.strip() if isinstance(law_id, str) and law_id.strip() else None
+        raw_amendments = amendments if amendments is not None else getattr(parsed, "amendments", [])
+        amendments_payload = Jsonb(list(raw_amendments or []))
 
         with self._connect() as conn, conn.cursor() as cur:
-            if not is_draft:
-                if law_id:
-                    cur.execute("DELETE FROM legal_acts WHERE law_id = %s AND is_draft = FALSE", (law_id,))
-                cur.execute("DELETE FROM legal_acts WHERE title = %s AND is_draft = FALSE", (parsed.title,))
+            existing_row: Optional[tuple[Any, ...]] = None
+            if clean_law_id:
+                cur.execute(
+                    "SELECT id::text, version FROM legal_acts WHERE law_id = %s AND is_draft = %s LIMIT 1",
+                    (clean_law_id, is_draft),
+                )
+                existing_row = cur.fetchone()
+            elif not is_draft:
+                cur.execute(
+                    "SELECT id::text, version FROM legal_acts WHERE title = %s AND is_draft = FALSE LIMIT 1",
+                    (parsed.title,),
+                )
+                existing_row = cur.fetchone()
 
-            cur.execute(
-                """
-                INSERT INTO legal_acts (
-                    id, title, act_type, source_url, law_id, adopted_date,
-                    effective_date, status, version, sector, content_hash, is_draft, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                """,
-                (
-                    act_id,
-                    parsed.title,
-                    act_type,
-                    source_url,
-                    law_id,
-                    adopted_date,
-                    effective_date,
-                    resolved_status,
-                    int(version),
-                    sector,
-                    content_hash,
-                    is_draft,
-                ),
-            )
+            if existing_row is not None:
+                act_id = str(existing_row[0])
+                cur.execute(
+                    """
+                    UPDATE legal_acts
+                    SET title = %s,
+                        act_type = %s,
+                        source_url = COALESCE(NULLIF(%s, ''), source_url),
+                        law_id = COALESCE(%s, law_id),
+                        adopted_date = COALESCE(%s, adopted_date),
+                        effective_date = COALESCE(%s, effective_date),
+                        enacted_date = COALESCE(%s, enacted_date),
+                        status = %s,
+                        version = COALESCE(version, 1) + 1,
+                        sector = COALESCE(%s, sector),
+                        content_hash = %s,
+                        is_draft = %s,
+                        amendments_json = %s,
+                        updated_at = NOW()
+                    WHERE id = %s::uuid
+                    """,
+                    (
+                        parsed.title,
+                        act_type,
+                        source_url,
+                        clean_law_id,
+                        adopted_date,
+                        effective_date,
+                        enacted_date,
+                        resolved_status,
+                        sector,
+                        content_hash,
+                        is_draft,
+                        amendments_payload,
+                        act_id,
+                    ),
+                )
+                cur.execute("DELETE FROM kg_edges WHERE act_id = %s::uuid", (act_id,))
+                cur.execute("DELETE FROM kg_entities WHERE act_id = %s::uuid", (act_id,))
+                cur.execute("DELETE FROM legal_definitions WHERE act_id = %s::uuid", (act_id,))
+                cur.execute("DELETE FROM legal_provisions WHERE act_id = %s::uuid", (act_id,))
+            else:
+                act_id = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO legal_acts (
+                        id, title, act_type, source_url, law_id, adopted_date,
+                        effective_date, enacted_date, status, version, sector,
+                        content_hash, is_draft, amendments_json, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                    """,
+                    (
+                        act_id,
+                        parsed.title,
+                        act_type,
+                        source_url,
+                        clean_law_id,
+                        adopted_date,
+                        effective_date,
+                        enacted_date,
+                        resolved_status,
+                        int(version),
+                        sector,
+                        content_hash,
+                        is_draft,
+                        amendments_payload,
+                    ),
+                )
 
             if parsed.provisions:
                 prov_rows: list[tuple[Any, ...]] = []
@@ -373,11 +503,15 @@ class PostgresLegalStore:
         threshold: float = 0.62,
         top_k: int = 3,
         sector: Optional[str] = None,
+        exclude_law_id: Optional[str] = None,
     ) -> list[CandidateOverlapWithSource]:
         """Hybrid search combining HNSW cosine, tsvector GIN, pg_trgm, and exact definition match."""
         candidates: list[CandidateOverlapWithSource] = []
         seen: set[tuple[str, str]] = set()
         draft_def_by_prov = {d.provision_id: d for d in draft_definitions}
+        clean_exclude_law_id = (
+            exclude_law_id.strip() if isinstance(exclude_law_id, str) and exclude_law_id.strip() else None
+        )
 
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(f"SET LOCAL hnsw.ef_search = {self.ef_search};")
@@ -401,8 +535,9 @@ class PostgresLegalStore:
                           AND a.status = 'active'
                           AND d.normalized_term = %s
                           AND (%s::text IS NULL OR a.sector = %s::text)
+                          AND (%s::text IS NULL OR a.law_id IS DISTINCT FROM %s::text)
                         """,
-                        (vec, d_def.normalized_term, sector, sector),
+                        (vec, d_def.normalized_term, sector, sector, clean_exclude_law_id, clean_exclude_law_id),
                     )
                     for row in cur.fetchall():
                         pair = (d_prov.id, row[0])
@@ -451,6 +586,7 @@ class PostgresLegalStore:
                           AND a.status = 'active'
                           AND p.embedding IS NOT NULL
                           AND (%(sector)s::text IS NULL OR a.sector = %(sector)s::text)
+                          AND (%(exclude_law_id)s::text IS NULL OR a.law_id IS DISTINCT FROM %(exclude_law_id)s::text)
                         ORDER BY p.embedding <=> %(vec)s::vector
                         LIMIT %(vec_limit)s
                     ),
@@ -461,6 +597,7 @@ class PostgresLegalStore:
                         WHERE a.is_draft = FALSE
                           AND a.status = 'active'
                           AND (%(sector)s::text IS NULL OR a.sector = %(sector)s::text)
+                          AND (%(exclude_law_id)s::text IS NULL OR a.law_id IS DISTINCT FROM %(exclude_law_id)s::text)
                           AND %(or_tsq)s <> ''
                           AND p.tsv @@ to_tsquery('simple', %(or_tsq)s)
                         ORDER BY ts_rank_cd(p.tsv, to_tsquery('simple', %(or_tsq)s)) DESC
@@ -473,6 +610,7 @@ class PostgresLegalStore:
                         WHERE a.is_draft = FALSE
                           AND a.status = 'active'
                           AND (%(sector)s::text IS NULL OR a.sector = %(sector)s::text)
+                          AND (%(exclude_law_id)s::text IS NULL OR a.law_id IS DISTINCT FROM %(exclude_law_id)s::text)
                           AND p.raw_text %% %(qtext)s
                         ORDER BY similarity(p.raw_text, %(qtext)s) DESC
                         LIMIT %(lex_limit)s
@@ -516,6 +654,7 @@ class PostgresLegalStore:
                     {
                         "vec": vec,
                         "sector": sector,
+                        "exclude_law_id": clean_exclude_law_id,
                         "vec_limit": vec_limit,
                         "lex_limit": lex_limit,
                         "final_limit": final_limit,
@@ -800,7 +939,7 @@ class PostgresLegalStore:
             return _row_to_dict(cur, cur.fetchone())
 
     # ------------------------------------------------------------------
-    # Users, Audit Logs & API Telemetry
+    # Users, Audit Runs, Revoked Tokens, Audit Logs & API Telemetry
     # ------------------------------------------------------------------
 
     def upsert_user(
@@ -808,13 +947,14 @@ class PostgresLegalStore:
         username: str,
         hashed_password: str,
         email: Optional[str] = None,
-        role: str = "viewer",
+        role: str = "reader",
         daily_quota: int = 50,
         is_active: bool = True,
         user_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create or update a user account by unique username."""
-        uid = user_id or str(uuid.uuid4())
+        uid = _coerce_uuid(user_id) or str(uuid.uuid4())
+        normalized_role = _normalize_store_role(role)
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -829,7 +969,7 @@ class PostgresLegalStore:
                 RETURNING id::text, username, email, hashed_password, role,
                           daily_quota, is_active, created_at::text
                 """,
-                (uid, username, email, hashed_password, role, int(daily_quota), is_active),
+                (uid, username, email, hashed_password, normalized_role, int(daily_quota), is_active),
             )
             row = cur.fetchone()
             conn.commit()
@@ -850,6 +990,349 @@ class PostgresLegalStore:
                 (username,),
             )
             return _row_to_dict(cur, cur.fetchone())
+
+    def list_users(self) -> list[dict[str, Any]]:
+        """List all user accounts without exposing password hashes."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text, username, email, role, daily_quota, is_active, created_at::text
+                FROM users
+                ORDER BY created_at DESC
+                """
+            )
+            return _rows_to_dicts(cur)
+
+    def get_user_by_id(self, user_id: str) -> Optional[dict[str, Any]]:
+        """Look up a user record by UUID without exposing password hash."""
+        uid = _coerce_uuid(user_id)
+        if uid is None:
+            return None
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text, username, email, role, daily_quota, is_active, created_at::text
+                FROM users
+                WHERE id = %s::uuid
+                """,
+                (uid,),
+            )
+            return _row_to_dict(cur, cur.fetchone())
+
+    def update_user(
+        self,
+        user_id: str,
+        role: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        daily_quota: Optional[int] = None,
+        hashed_password: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Update user role, active flag, quota, or password hash by UUID."""
+        uid = _coerce_uuid(user_id)
+        if uid is None:
+            return None
+
+        updates: list[str] = []
+        params: list[Any] = []
+        if role is not None:
+            updates.append("role = %s")
+            params.append(_normalize_store_role(role))
+        if is_active is not None:
+            updates.append("is_active = %s")
+            params.append(bool(is_active))
+        if daily_quota is not None:
+            updates.append("daily_quota = %s")
+            params.append(int(daily_quota))
+        if hashed_password is not None:
+            updates.append("hashed_password = %s")
+            params.append(hashed_password)
+
+        if not updates:
+            return self.get_user_by_id(uid)
+
+        params.append(uid)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE users
+                SET {', '.join(updates)}
+                WHERE id = %s::uuid
+                RETURNING id::text, username, email, role, daily_quota, is_active, created_at::text
+                """,
+                params,
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return _row_to_dict(cur, row)
+
+    def save_audit_run(
+        self,
+        audit_id: str,
+        draft_title: str,
+        report_json: dict[str, Any],
+        summary_json: dict[str, Any],
+        total_provisions: int,
+        source_format: str = "docx",
+        user_id: Optional[str] = None,
+        username: Optional[str] = None,
+        retention_days: int = 90,
+    ) -> str:
+        """Persist a full audit run report with configurable retention expiration."""
+        aid = _coerce_uuid(audit_id) or str(uuid.uuid4())
+        uid = _coerce_uuid(user_id)
+        expires_at = datetime.now(timezone.utc) + timedelta(days=max(1, int(retention_days)))
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_runs (
+                    id, user_id, username, draft_title, source_format,
+                    total_provisions, summary_json, report_json, expires_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    user_id = COALESCE(EXCLUDED.user_id, audit_runs.user_id),
+                    username = COALESCE(EXCLUDED.username, audit_runs.username),
+                    draft_title = EXCLUDED.draft_title,
+                    source_format = EXCLUDED.source_format,
+                    total_provisions = EXCLUDED.total_provisions,
+                    summary_json = EXCLUDED.summary_json,
+                    report_json = EXCLUDED.report_json,
+                    expires_at = EXCLUDED.expires_at
+                """,
+                (
+                    aid,
+                    uid,
+                    username,
+                    draft_title,
+                    source_format,
+                    int(total_provisions),
+                    Jsonb(summary_json or {}),
+                    Jsonb(report_json or {}),
+                    expires_at,
+                ),
+            )
+            conn.commit()
+        return aid
+
+    def list_audit_runs(
+        self,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List non-expired audit runs scoped by user unless is_admin is True."""
+        clauses = ["expires_at > NOW()"]
+        params: list[Any] = []
+        if not is_admin and user_id:
+            uid = _coerce_uuid(user_id)
+            if uid is None:
+                return []
+            clauses.append("user_id = %s::uuid")
+            params.append(uid)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id::text, user_id::text, username, draft_title, source_format,
+                       total_provisions, summary_json, created_at::text, expires_at::text
+                FROM audit_runs
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                params,
+            )
+            return _rows_to_dicts(cur)
+
+    def get_audit_run(self, audit_id: str) -> Optional[dict[str, Any]]:
+        """Fetch a single non-expired audit run including full report JSON."""
+        aid = _coerce_uuid(audit_id)
+        if aid is None:
+            return None
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text, user_id::text, username, draft_title, source_format,
+                       total_provisions, summary_json, report_json,
+                       created_at::text, expires_at::text
+                FROM audit_runs
+                WHERE id = %s::uuid AND expires_at > NOW()
+                """,
+                (aid,),
+            )
+            return _row_to_dict(cur, cur.fetchone())
+
+    def delete_audit_run(
+        self,
+        audit_id: str,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> bool:
+        """Delete an audit run if caller is admin or owns the run."""
+        aid = _coerce_uuid(audit_id)
+        if aid is None:
+            return False
+        with self._connect() as conn, conn.cursor() as cur:
+            if is_admin:
+                cur.execute("DELETE FROM audit_runs WHERE id = %s::uuid", (aid,))
+            else:
+                uid = _coerce_uuid(user_id)
+                if uid is None:
+                    return False
+                cur.execute(
+                    "DELETE FROM audit_runs WHERE id = %s::uuid AND user_id = %s::uuid",
+                    (aid, uid),
+                )
+            deleted = cur.rowcount > 0
+            conn.commit()
+        return deleted
+
+    def purge_expired_audit_runs(self) -> int:
+        """Delete expired audit runs and return the number of removed rows."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM audit_runs WHERE expires_at <= NOW()")
+            count = int(cur.rowcount or 0)
+            conn.commit()
+        return count
+
+    def revoke_token(
+        self,
+        jti: str,
+        user_id: Optional[str],
+        expires_at: datetime,
+    ) -> None:
+        """Persist a revoked JWT JTI so it cannot be reused before expiry."""
+        if not jti or not jti.strip():
+            return
+        uid = _coerce_uuid(user_id)
+        exp = expires_at if expires_at.tzinfo is not None else expires_at.replace(tzinfo=timezone.utc)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO revoked_tokens (jti, user_id, expires_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (jti) DO NOTHING
+                """,
+                (jti.strip(), uid, exp),
+            )
+            conn.commit()
+
+    def is_token_revoked(self, jti: str) -> bool:
+        """Return True if the JWT JTI has been revoked."""
+        if not jti or not jti.strip():
+            return False
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM revoked_tokens WHERE jti = %s LIMIT 1",
+                (jti.strip(),),
+            )
+            return cur.fetchone() is not None
+
+    def count_user_audits_today(self, user_id: str) -> int:
+        """Count audit runs created today (UTC) by the given user."""
+        uid = _coerce_uuid(user_id)
+        if uid is None:
+            return 0
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM audit_runs
+                WHERE user_id = %s::uuid
+                  AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                """,
+                (uid,),
+            )
+            return _scalar_int(cur)
+
+    def list_kg_graph_for_active_acts(self) -> list[dict[str, Any]]:
+        """Load active non-draft acts with persisted KG entities, edges, provisions, and definitions."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text, title, act_type, source_url, law_id, adopted_date,
+                       effective_date, enacted_date, status, version, sector
+                FROM legal_acts
+                WHERE status = 'active' AND is_draft = FALSE
+                ORDER BY created_at DESC
+                """
+            )
+            acts = _rows_to_dicts(cur)
+            if not acts:
+                return []
+
+            act_ids = [a["id"] for a in acts]
+            acts_by_id: dict[str, dict[str, Any]] = {}
+            for act in acts:
+                act["entities"] = []
+                act["edges"] = []
+                act["provisions"] = []
+                act["definitions"] = []
+                acts_by_id[act["id"]] = act
+
+            cur.execute(
+                """
+                SELECT id::text, act_id::text, name, normalized_name, entity_type
+                FROM kg_entities
+                WHERE act_id = ANY(%s::uuid[])
+                """,
+                (act_ids,),
+            )
+            for row in _rows_to_dicts(cur):
+                parent = acts_by_id.get(row.pop("act_id"))
+                if parent is not None:
+                    parent["entities"].append(row)
+
+            cur.execute(
+                """
+                SELECT id::text, act_id::text, source_entity_id::text, target_entity_id::text,
+                       relation_type, provision_id::text
+                FROM kg_edges
+                WHERE act_id = ANY(%s::uuid[])
+                """,
+                (act_ids,),
+            )
+            for row in _rows_to_dicts(cur):
+                parent = acts_by_id.get(row.pop("act_id"))
+                if parent is not None:
+                    parent["edges"].append(row)
+
+            cur.execute(
+                """
+                SELECT p.id::text, p.act_id::text, p.provision_code, p.hierarchy_level,
+                       p.chapter_title, p.article_number, p.article_title,
+                       p.paragraph_number, p.raw_text, p.contextual_text
+                FROM legal_provisions p
+                WHERE p.act_id = ANY(%s::uuid[])
+                  AND p.id IN (
+                      SELECT DISTINCT e.provision_id
+                      FROM kg_edges e
+                      WHERE e.act_id = ANY(%s::uuid[]) AND e.provision_id IS NOT NULL
+                  )
+                """,
+                (act_ids, act_ids),
+            )
+            for row in _rows_to_dicts(cur):
+                parent = acts_by_id.get(row.pop("act_id"))
+                if parent is not None:
+                    parent["provisions"].append(row)
+
+            cur.execute(
+                """
+                SELECT act_id::text, term, normalized_term
+                FROM legal_definitions
+                WHERE act_id = ANY(%s::uuid[])
+                """,
+                (act_ids,),
+            )
+            for row in _rows_to_dicts(cur):
+                parent = acts_by_id.get(row.pop("act_id"))
+                if parent is not None:
+                    parent["definitions"].append(row)
+
+            return acts
 
     def record_audit_log(
         self,

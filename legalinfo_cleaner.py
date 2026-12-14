@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
@@ -55,10 +55,28 @@ INLINE_AMENDMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+PAREN_AMENDMENT_LINE_PATTERN = re.compile(
+    r"^\s*\(\s*Энэ\s+[^()\n]{5,450}?(?:хуулиар\s+(?:өөрчлөлт|өөрчлөн|нэмсэн|хассан|хүчингүй)|"
+    r"өөрчлөлт\s+оруулсан|өөрчлөн\s+найруулсан|нэмэлт\s+оруулсан|хүчингүй\s+болсонд|"
+    r"дагаж\s+мөрдөнө)[^()\n]{0,120}\)\.?\s*$",
+    re.IGNORECASE,
+)
+
+PAREN_INLINE_AMENDMENT_PATTERN = re.compile(
+    r"\(\s*Энэ\s+[^()\n]{5,450}?(?:хуулиар\s+(?:өөрчлөлт|өөрчлөн|нэмсэн|хассан|хүчингүй)|"
+    r"өөрчлөлт\s+оруулсан|өөрчлөн\s+найруулсан|нэмэлт\s+оруулсан|хүчингүй\s+болсонд)[^()\n]{0,120}\)\.?",
+    re.IGNORECASE,
+)
+
 STRAY_AMENDMENT_TAIL_PATTERN = re.compile(r"(?:\bнэмсэн\s*\./|/\s*$|^\s*нэмсэн\s*\.)", re.IGNORECASE)
 
 ADOPTED_DATE_PATTERN = re.compile(
     r"(\d{4}\s+оны\s+\d{1,2}\s*(?:дугаар|дүгээр)\s+сарын\s+\d{1,2}-?(?:ны|ний)\s+өдөр)"
+)
+
+AMENDMENT_DATE_PATTERN = re.compile(
+    r"(\d{4}\s+оны\s+\d{1,2}\s*(?:дугаар|дүгээр)?\s*сарын\s+\d{1,2}"
+    r"(?:-?(?:ны|ний))?(?:\s+өд(?:өр|рийн))?|\d{4}-\d{2}-\d{2})"
 )
 
 
@@ -76,6 +94,7 @@ class CleanedAct:
     clean_length: int
     stripped_footnotes: int
     stripped_tables: int
+    amendments: list[dict[str, str]] = field(default_factory=list)
 
 
 def extract_law_id(url: str) -> Optional[str]:
@@ -90,10 +109,37 @@ def extract_law_id(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def clean_raw_legal_text(text: str) -> tuple[str, int]:
-    """Normalize whitespace, strip headers/signatures/footnotes, and split inline provisions."""
+def _extract_amendment_date(note: str) -> str:
+    """Extract normalized date string from an amendment footnote."""
+    match = AMENDMENT_DATE_PATTERN.search(note)
+    if not match:
+        return ""
+    date_str = re.sub(r"\s+", " ", match.group(1)).strip()
+    return re.sub(r"\s+өдрийн$", " өдөр", date_str)
+
+
+def _record_amendment(
+    raw_note: str,
+    amendments: list[dict[str, str]],
+    seen_notes: set[str],
+) -> None:
+    """Normalize and deduplicate an extracted amendment footnote record."""
+    clean_note = re.sub(r"\s+", " ", raw_note).strip()
+    if not clean_note or clean_note in seen_notes:
+        return
+    seen_notes.add(clean_note)
+    amendments.append(
+        {
+            "date": _extract_amendment_date(clean_note),
+            "note": clean_note,
+        }
+    )
+
+
+def _clean_raw_legal_text_with_amendments(text: str) -> tuple[str, int, list[dict[str, str]]]:
+    """Normalize whitespace, capture/strip footnotes, and split inline provisions."""
     if not text:
-        return "", 0
+        return "", 0, []
 
     normalized = (
         text.replace("\r\n", "\n")
@@ -106,6 +152,8 @@ def clean_raw_legal_text(text: str) -> tuple[str, int]:
     normalized = re.sub(r"[ \t]+", " ", normalized)
 
     stripped_footnotes = 0
+    amendments: list[dict[str, str]] = []
+    seen_notes: set[str] = set()
     kept_lines: list[str] = []
 
     for raw_line in normalized.splitlines():
@@ -118,15 +166,22 @@ def clean_raw_legal_text(text: str) -> tuple[str, int]:
             break
 
         # Remove amendment footnotes on standalone lines
-        if AMENDMENT_LINE_PATTERN.match(line):
+        if AMENDMENT_LINE_PATTERN.match(line) or PAREN_AMENDMENT_LINE_PATTERN.match(line):
+            _record_amendment(line, amendments, seen_notes)
             stripped_footnotes += 1
             continue
 
         # Remove inline amendment footnotes inside a line
         inline_matches = INLINE_AMENDMENT_PATTERN.findall(line)
-        if inline_matches:
-            stripped_footnotes += len(inline_matches)
-            line = INLINE_AMENDMENT_PATTERN.sub(" ", line).strip()
+        paren_matches = PAREN_INLINE_AMENDMENT_PATTERN.findall(line)
+        if inline_matches or paren_matches:
+            for match in inline_matches:
+                _record_amendment(match, amendments, seen_notes)
+            for match in paren_matches:
+                _record_amendment(match, amendments, seen_notes)
+            stripped_footnotes += len(inline_matches) + len(paren_matches)
+            line = INLINE_AMENDMENT_PATTERN.sub(" ", line)
+            line = PAREN_INLINE_AMENDMENT_PATTERN.sub(" ", line).strip()
             line = STRAY_AMENDMENT_TAIL_PATTERN.sub(" ", line).strip()
             line = re.sub(r"\s{2,}", " ", line)
             if not line:
@@ -160,7 +215,13 @@ def clean_raw_legal_text(text: str) -> tuple[str, int]:
     )
 
     final_lines = [ln.strip() for ln in joined.splitlines() if ln.strip()]
-    return "\n".join(final_lines), stripped_footnotes
+    return "\n".join(final_lines), stripped_footnotes, amendments
+
+
+def clean_raw_legal_text(text: str) -> tuple[str, int]:
+    """Normalize whitespace, strip headers/signatures/footnotes, and split inline provisions."""
+    cleaned_text, stripped_footnotes, _ = _clean_raw_legal_text_with_amendments(text)
+    return cleaned_text, stripped_footnotes
 
 
 def _extract_title_and_date(raw_text: str, soup: Optional[BeautifulSoup] = None) -> tuple[str, Optional[str]]:
@@ -286,7 +347,7 @@ def clean_legalinfo_html(
     if title_override:
         title = title_override.strip()
 
-    clean_text, stripped_footnotes = clean_raw_legal_text(raw_text)
+    clean_text, stripped_footnotes, amendments = _clean_raw_legal_text_with_amendments(raw_text)
 
     # Remove leading title/subtitle echoes if they appear right before Chapter/Article 1
     lines = clean_text.splitlines()
@@ -305,6 +366,7 @@ def clean_legalinfo_html(
         clean_length=len(clean_text),
         stripped_footnotes=stripped_footnotes,
         stripped_tables=stripped_tables,
+        amendments=amendments,
     )
 
 
@@ -339,7 +401,7 @@ def clean_docx_bytes(
     elif filename and title == "Тодорхойгүй хууль тогтоомжийн акт":
         title = Path(filename).stem.replace("_", " ")
 
-    clean_text, stripped_footnotes = clean_raw_legal_text(raw_text)
+    clean_text, stripped_footnotes, amendments = _clean_raw_legal_text_with_amendments(raw_text)
     return CleanedAct(
         title=title,
         act_type=act_type,
@@ -351,6 +413,7 @@ def clean_docx_bytes(
         clean_length=len(clean_text),
         stripped_footnotes=stripped_footnotes,
         stripped_tables=stripped_tables,
+        amendments=amendments,
     )
 
 

@@ -6,7 +6,9 @@ import asyncio
 import base64
 import json
 import os
+import socket
 import time
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -77,7 +79,36 @@ def _get_allowed_origins() -> list[str]:
     return origins or DEFAULT_ALLOWED_ORIGINS
 
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["120/minute"])
+def _get_client_ip(request: Request) -> str:
+    """Resolve client IP honoring X-Forwarded-For behind Nginx/Cloud Run proxies."""
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return get_remote_address(request)
+
+
+def _resolve_limiter_storage_uri() -> str:
+    """Use REDIS_URL for shared rate limiting when reachable, else fall back to memory://."""
+    redis_url = (os.getenv("REDIS_URL") or "").strip()
+    if not redis_url:
+        return "memory://"
+    try:
+        parsed = urllib.parse.urlparse(redis_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 6379
+        with socket.create_connection((host, port), timeout=0.25):
+            return redis_url
+    except OSError:
+        return "memory://"
+
+
+limiter = Limiter(
+    key_func=_get_client_ip,
+    default_limits=["120/minute"],
+    storage_uri=_resolve_limiter_storage_uri(),
+)
 
 
 class IngestUrlRequest(BaseModel):
@@ -85,7 +116,7 @@ class IngestUrlRequest(BaseModel):
     act_type: str = Field(default="Хууль")
     title_override: Optional[str] = None
     keep_tables: bool = False
-    use_playwright_fallback: bool = True
+    use_playwright_fallback: bool = False
 
 
 class TextAuditRequest(BaseModel):
@@ -106,7 +137,23 @@ class LoginRequest(BaseModel):
 
 class DANCallbackRequest(BaseModel):
     code: str = Field(..., min_length=1)
-    mock_profile: Optional[dict[str, Any]] = None
+    state: str = Field(default="")
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=8)
+    email: Optional[str] = None
+    role: Role = "reader"
+    daily_quota: int = Field(default=50, ge=1, le=10000)
+    is_active: bool = True
+
+
+class AdminUpdateUserRequest(BaseModel):
+    role: Optional[Role] = None
+    is_active: Optional[bool] = None
+    daily_quota: Optional[int] = Field(default=None, ge=1, le=10000)
+    password: Optional[str] = Field(default=None, min_length=8)
 
 
 class ReviewFindingRequest(BaseModel):
@@ -160,6 +207,9 @@ def init_runtime() -> None:
         embedder=state.embedder,
         auditor=state.auditor,
         reranker=state.reranker,
+        gap_detector=state.gap_detector,
+        kg_analyzer=state.kg_analyzer,
+        zzs_generator=state.zzs_generator,
     )
     state.auth_manager = get_auth_manager()
     state.auth_manager.seed_dev_users()
@@ -174,7 +224,14 @@ def init_runtime() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_runtime()
-    yield
+    try:
+        yield
+    finally:
+        if hasattr(state, "store") and hasattr(state.store, "close"):
+            try:
+                state.store.close()
+            except Exception:
+                pass
 
 
 app = FastAPI(
@@ -217,9 +274,44 @@ def _ensure_ready() -> None:
         init_runtime()
 
 
+def _validate_legalinfo_url(raw_url: str) -> str:
+    """Enforce strict SSRF allowlist restricting URL ingestion to https://legalinfo.mn."""
+    cleaned = (raw_url or "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme not in {"https", "http"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or host not in {"legalinfo.mn", "www.legalinfo.mn"}
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="SSRF хамгаалалт: Зөвхөн https://legalinfo.mn/... хаяг руу хандахыг зөвшөөрнө.",
+        )
+    return cleaned
+
+
+def _enforce_daily_quota(user: AuthUser) -> None:
+    """Enforce per-user daily audit quota against Postgres/store counter."""
+    if not _is_auth_required() or user.id == "dev-local" or user.role == "admin":
+        return
+    if hasattr(state.store, "count_user_audits_today"):
+        used = int(state.store.count_user_audits_today(user.id))
+        if used >= int(user.daily_quota):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Өдрийн аудитын лимит ({user.daily_quota}) хэтэрсэн байна. Маргааш дахин оролдоно уу.",
+            )
+
+
 def rbac_guard(*roles: Role) -> Callable[..., Coroutine[Any, Any, AuthUser]]:
-    """Enforce strict JWT + RBAC when AUTH_REQUIRED=true or when a Bearer token is supplied."""
+    """Enforce strict JWT + DB revocation/active status + RBAC."""
     allowed = {str(r) for r in roles}
+    if "lawyer" in allowed:
+        allowed.add("analyst")
+    if "analyst" in allowed:
+        allowed.add("lawyer")
 
     async def _guard(
         optional_user: Optional[AuthUser] = Depends(get_optional_user),
@@ -231,20 +323,22 @@ def rbac_guard(*roles: Role) -> Callable[..., Coroutine[Any, Any, AuthUser]]:
                     detail="Нэвтрэх шаардлагатай (Authorization: Bearer <token>).",
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            if optional_user.role not in allowed:
+            validated = AuthManager.validate_user_in_store(optional_user, optional_user.jti, state.store)
+            if validated.role not in allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Энэ үйлдэлд эрх хүрэлцэхгүй байна ({', '.join(sorted(allowed))}).",
                 )
-            return optional_user
+            return validated
 
         if optional_user is not None:
-            if optional_user.role not in allowed:
+            validated = AuthManager.validate_user_in_store(optional_user, optional_user.jti, state.store)
+            if validated.role not in allowed:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Энэ үйлдэлд эрх хүрэлцэхгүй байна ({', '.join(sorted(allowed))}).",
                 )
-            return optional_user
+            return validated
 
         return AuthUser(id="dev-local", username="dev-local", role=roles[0])
 
@@ -260,6 +354,8 @@ def _upsert_act_compat(
     adopted_date: Optional[str],
     is_draft: bool,
     sector: Optional[str] = None,
+    enacted_date: Optional[str] = None,
+    amendments: Optional[list[dict[str, str]]] = None,
 ) -> str:
     try:
         return str(
@@ -272,24 +368,42 @@ def _upsert_act_compat(
                 adopted_date=adopted_date,
                 is_draft=is_draft,
                 sector=sector,
+                enacted_date=enacted_date,
+                amendments=amendments,
             )
         )
     except TypeError:
-        return str(
-            state.store.upsert_act(
-                parsed=parsed,
-                embeddings=embeddings,
-                act_type=act_type,
-                source_url=source_url,
-                law_id=law_id,
-                adopted_date=adopted_date,
-                is_draft=is_draft,
+        try:
+            return str(
+                state.store.upsert_act(
+                    parsed=parsed,
+                    embeddings=embeddings,
+                    act_type=act_type,
+                    source_url=source_url,
+                    law_id=law_id,
+                    adopted_date=adopted_date,
+                    is_draft=is_draft,
+                    sector=sector,
+                )
             )
-        )
+        except TypeError:
+            return str(
+                state.store.upsert_act(
+                    parsed=parsed,
+                    embeddings=embeddings,
+                    act_type=act_type,
+                    source_url=source_url,
+                    law_id=law_id,
+                    adopted_date=adopted_date,
+                    is_draft=is_draft,
+                )
+            )
 
 
 def _ingest_cleaned_act_sync(cleaned: CleanedAct, is_draft: bool = False) -> dict[str, Any]:
     parsed = state.parser.parse(cleaned.clean_text, cleaned.title)
+    if getattr(cleaned, "amendments", None):
+        parsed.amendments = list(cleaned.amendments)
     if not parsed.provisions:
         raise ValueError(f"'{cleaned.title}' баримт бичгээс зүйл, заалт олдсонгүй.")
     embeddings = state.embedder.embed_texts([p.contextual_text for p in parsed.provisions])
@@ -303,6 +417,8 @@ def _ingest_cleaned_act_sync(cleaned: CleanedAct, is_draft: bool = False) -> dic
         adopted_date=cleaned.adopted_date,
         is_draft=is_draft,
         sector=sector,
+        enacted_date=cleaned.adopted_date,
+        amendments=getattr(cleaned, "amendments", None),
     )
     return {
         "act_id": act_id,
@@ -311,6 +427,7 @@ def _ingest_cleaned_act_sync(cleaned: CleanedAct, is_draft: bool = False) -> dic
         "law_id": cleaned.law_id,
         "sector": sector,
         "adopted_date": cleaned.adopted_date,
+        "amendments_count": len(getattr(cleaned, "amendments", [])),
         "provisions_indexed": len(parsed.provisions),
         "definitions_indexed": len(parsed.definitions),
         "kg_entities_indexed": len(parsed.entities),
@@ -328,8 +445,12 @@ async def _run_audit_pipeline(
     use_reranker: bool,
     save_findings: bool,
     sector: Optional[str] = None,
+    user: Optional[AuthUser] = None,
+    exclude_law_id: Optional[str] = None,
 ) -> dict[str, Any]:
     parsed = await asyncio.to_thread(state.parser.parse, cleaned.clean_text, cleaned.title)
+    if getattr(cleaned, "amendments", None):
+        parsed.amendments = list(cleaned.amendments)
     if not parsed.provisions:
         raise HTTPException(
             status_code=422,
@@ -365,18 +486,31 @@ async def _run_audit_pipeline(
                     threshold=threshold,
                     top_k=top_k,
                     sector=sector,
+                    exclude_law_id=exclude_law_id,
                 )
             )
         except TypeError:
-            return list(
-                state.store.find_candidate_overlaps(
-                    parsed.provisions,
-                    draft_embeddings,
-                    parsed.definitions,
-                    threshold,
-                    top_k,
+            try:
+                return list(
+                    state.store.find_candidate_overlaps(
+                        parsed.provisions,
+                        draft_embeddings,
+                        parsed.definitions,
+                        threshold=threshold,
+                        top_k=top_k,
+                        sector=sector,
+                    )
                 )
-            )
+            except TypeError:
+                return list(
+                    state.store.find_candidate_overlaps(
+                        parsed.provisions,
+                        draft_embeddings,
+                        parsed.definitions,
+                        threshold,
+                        top_k,
+                    )
+                )
 
     raw_candidates = await asyncio.to_thread(_find_candidates)
 
@@ -400,6 +534,17 @@ async def _run_audit_pipeline(
         max_concurrency=5,
     )
 
+    llm_warnings: list[str] = []
+    for item in raw_findings:
+        w = item.get("audit_warning")
+        if w and w not in llm_warnings:
+            llm_warnings.append(str(w))
+
+    any_fallback = any(item.get("audit_engine") == "heuristic_fallback" for item in raw_findings) or (
+        use_llm and state.auditor.client is None
+    )
+    audit_engine = "heuristic_fallback" if (not use_llm or any_fallback) else "llm"
+
     findings = [f for f in raw_findings if f["overlap_type"] != "NO_OVERLAP"]
     deduped: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str]] = set()
@@ -422,11 +567,49 @@ async def _run_audit_pipeline(
     if save_findings and draft_act_id and deduped:
         await asyncio.to_thread(state.store.save_findings, draft_act_id, deduped)
 
-    gaps = await asyncio.to_thread(state.gap_detector.analyze, parsed, cleaned.clean_text)
-    active_acts = await asyncio.to_thread(state.store.list_acts)
-    active_graph = [a for a in active_acts if not a.get("is_draft")]
+    if use_llm:
+        gaps_dicts, gap_warnings = await state.gap_detector.analyze_with_llm(
+            parsed,
+            auditor=state.auditor,
+            full_text=cleaned.clean_text,
+        )
+        for w in gap_warnings:
+            if w not in llm_warnings:
+                llm_warnings.append(w)
+    else:
+        gaps_objs = await asyncio.to_thread(state.gap_detector.analyze, parsed, cleaned.clean_text)
+        gaps_dicts = [asdict(g) for g in gaps_objs]
+
+    def _load_kg_acts() -> list[dict[str, Any]]:
+        if hasattr(state.store, "list_kg_graph_for_active_acts"):
+            try:
+                graph = state.store.list_kg_graph_for_active_acts()
+                if graph:
+                    return list(graph)
+            except Exception:
+                pass
+        return [a for a in state.store.list_acts() if not a.get("is_draft")]
+
+    active_graph = await asyncio.to_thread(_load_kg_acts)
     kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, deduped)
-    zzs_proposals = await asyncio.to_thread(state.zzs_generator.generate, parsed.title, deduped, gaps)
+    kg_dicts = [asdict(k) for k in kg_insights]
+
+    if use_llm:
+        zzs_bundle, zzs_warnings = await state.zzs_generator.generate_with_llm(
+            parsed.title,
+            deduped,
+            gaps_dicts,
+            kg_dicts,
+            auditor=state.auditor,
+            use_llm=True,
+        )
+        zzs_dicts = list(zzs_bundle.get("proposals") or [])
+        for w in zzs_warnings:
+            if w not in llm_warnings:
+                llm_warnings.append(w)
+    else:
+        zzs_objs = await asyncio.to_thread(state.zzs_generator.generate, parsed.title, deduped)
+        zzs_dicts = [asdict(z) for z in zzs_objs]
 
     summary_counts = {
         "total_draft_provisions": len(parsed.provisions),
@@ -440,9 +623,9 @@ async def _run_audit_pipeline(
         "mandate_overlap": sum(1 for f in deduped if f["overlap_type"] == "MANDATE_OVERLAP"),
         "norm_contradiction": sum(1 for f in deduped if f["overlap_type"] == "NORM_CONTRADICTION"),
         "term_conflict": sum(1 for f in deduped if f["overlap_type"] == "TERM_CONFLICT"),
-        "gaps_detected": len(gaps),
-        "kg_insights_count": len(kg_insights),
-        "zzs_proposals_count": len(zzs_proposals),
+        "gaps_detected": len(gaps_dicts),
+        "kg_insights_count": len(kg_dicts),
+        "zzs_proposals_count": len(zzs_dicts),
     }
 
     audit_id = draft_act_id or str(uuid.uuid4())
@@ -452,20 +635,40 @@ async def _run_audit_pipeline(
         "filename": filename,
         "threshold": threshold,
         "use_llm": use_llm,
+        "audit_engine": audit_engine,
+        "llm_warnings": llm_warnings,
         "embedding_mode": state.embedder.active_mode,
         "embedding_model": state.embedder.active_model,
         "disclaimer": PRELIMINARY_DISCLAIMER_MN,
         "rerank_stats": rerank_stats_dict,
         "summary": summary_counts,
         "findings": deduped,
-        "gaps": [asdict(g) for g in gaps],
-        "kg_insights": [asdict(k) for k in kg_insights],
-        "zzs_proposals": [asdict(z) for z in zzs_proposals],
+        "gaps": gaps_dicts,
+        "kg_insights": kg_dicts,
+        "zzs_proposals": zzs_dicts,
+        "user_id": user.id if user else None,
+        "username": user.username if user else None,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     state.audit_history.insert(0, report)
     if len(state.audit_history) > 100:
         state.audit_history.pop()
+
+    if save_findings and hasattr(state.store, "save_audit_run"):
+        retention_days = int(os.getenv("AUDIT_RETENTION_DAYS", "90") or "90")
+        src_fmt = "pdf" if filename.lower().endswith(".pdf") else ("text" if filename.endswith(".txt") else "docx")
+        await asyncio.to_thread(
+            state.store.save_audit_run,
+            audit_id=audit_id,
+            draft_title=parsed.title,
+            report_json=report,
+            summary_json=summary_counts,
+            total_provisions=len(parsed.provisions),
+            source_format=src_fmt,
+            user_id=user.id if (user and user.id != "dev-local") else None,
+            username=user.username if user else None,
+            retention_days=retention_days,
+        )
     return report
 
 
@@ -507,30 +710,170 @@ async def auth_login(req: LoginRequest, request: Request) -> dict[str, Any]:
         action="AUTH_LOGIN",
         resource="auth/login",
         user=user,
-        ip_address=request.client.host if request.client else None,
+        ip_address=_get_client_ip(request),
     )
     return {"access_token": token, "token_type": "bearer", "user": asdict(user)}
+
+
+@app.post("/api/v1/auth/logout")
+async def auth_logout(
+    request: Request,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    if user.jti:
+        state.auth_manager.revoke_jti(user.jti)
+        if hasattr(state.store, "revoke_token"):
+            exp_dt = user.exp or datetime.now(timezone.utc)
+            try:
+                await asyncio.to_thread(state.store.revoke_token, user.jti, user.id, exp_dt)
+            except Exception:
+                pass
+    state.audit_logger.log(
+        action="AUTH_LOGOUT",
+        resource="auth/logout",
+        user=user,
+        ip_address=_get_client_ip(request),
+    )
+    return {"status": "logged_out", "jti": user.jti}
 
 
 @app.get("/api/v1/auth/me")
 async def auth_me(user: Optional[AuthUser] = Depends(get_optional_user)) -> dict[str, Any]:
     if user is None:
         return {"authenticated": False, "user": None}
-    return {"authenticated": True, "user": asdict(user)}
+    try:
+        validated = AuthManager.validate_user_in_store(user, user.jti, state.store)
+    except HTTPException:
+        return {"authenticated": False, "user": None}
+    return {"authenticated": True, "user": asdict(validated)}
+
+
+@app.get("/api/v1/auth/dan/login")
+async def auth_dan_login() -> dict[str, Any]:
+    _ensure_ready()
+    if not state.dan_adapter.is_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="DAN SSO (sso.gov.mn) идэвхгүй байна (DAN_SSO_ENABLED=false).",
+        )
+    signed_state = state.dan_adapter.create_signed_state(state.auth_manager.secret_key)
+    auth_url = state.dan_adapter.get_authorization_url(state=signed_state)
+    return {"authorization_url": auth_url, "state": signed_state}
 
 
 @app.post("/api/v1/auth/dan/callback")
 async def auth_dan_callback(req: DANCallbackRequest, request: Request) -> dict[str, Any]:
     _ensure_ready()
-    user = state.dan_adapter.exchange_code_for_user(req.code, mock_profile=req.mock_profile)
+    if not state.dan_adapter.is_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="DAN SSO (sso.gov.mn) идэвхгүй байна (DAN_SSO_ENABLED=false).",
+        )
+    if not state.dan_adapter.verify_signed_state(req.state, state.auth_manager.secret_key):
+        raise HTTPException(status_code=400, detail="DAN OAuth2 state буруу эсвэл хугацаа дууссан байна.")
+    try:
+        user = await state.dan_adapter.aexchange_code_for_user(req.code)
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
     token = state.auth_manager.create_access_token(user)
     state.audit_logger.log(
         action="AUTH_DAN_LOGIN",
         resource="auth/dan/callback",
         user=user,
-        ip_address=request.client.host if request.client else None,
+        ip_address=_get_client_ip(request),
     )
     return {"access_token": token, "token_type": "bearer", "user": asdict(user)}
+
+
+@app.get("/api/v1/admin/users")
+async def admin_list_users(
+    _admin: AuthUser = Depends(rbac_guard("admin")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    users = await asyncio.to_thread(state.store.list_users) if hasattr(state.store, "list_users") else []
+    return {"users": users, "count": len(users)}
+
+
+@app.post("/api/v1/admin/users")
+async def admin_create_user(
+    req: AdminCreateUserRequest,
+    request: Request,
+    admin_user: AuthUser = Depends(rbac_guard("admin")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    if not hasattr(state.store, "upsert_user"):
+        raise HTTPException(status_code=501, detail="Store does not support user persistence.")
+    hashed = AuthManager.hash_password(req.password)
+    created = await asyncio.to_thread(
+        state.store.upsert_user,
+        username=req.username,
+        hashed_password=hashed,
+        role=req.role,
+        email=req.email,
+        daily_quota=req.daily_quota,
+        is_active=req.is_active,
+    )
+    state.audit_logger.log(
+        action="ADMIN_CREATE_USER",
+        resource=req.username,
+        user=admin_user,
+        ip_address=_get_client_ip(request),
+        details={"role": req.role, "daily_quota": req.daily_quota},
+    )
+    return {"status": "created", "user": created}
+
+
+@app.patch("/api/v1/admin/users/{user_id}")
+async def admin_update_user(
+    user_id: str,
+    req: AdminUpdateUserRequest,
+    request: Request,
+    admin_user: AuthUser = Depends(rbac_guard("admin")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    if not hasattr(state.store, "update_user"):
+        raise HTTPException(status_code=501, detail="Store does not support user updates.")
+    hashed_pw = AuthManager.hash_password(req.password) if req.password else None
+    updated = await asyncio.to_thread(
+        state.store.update_user,
+        user_id=user_id,
+        role=req.role,
+        is_active=req.is_active,
+        daily_quota=req.daily_quota,
+        hashed_password=hashed_pw,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"User not found: {user_id}")
+    state.audit_logger.log(
+        action="ADMIN_UPDATE_USER",
+        resource=user_id,
+        user=admin_user,
+        ip_address=_get_client_ip(request),
+        details={"role": updated.get("role"), "is_active": updated.get("is_active")},
+    )
+    return {"status": "updated", "user": updated}
+
+
+@app.delete("/api/v1/admin/users/{user_id}")
+async def admin_deactivate_user(
+    user_id: str,
+    request: Request,
+    admin_user: AuthUser = Depends(rbac_guard("admin")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    if not hasattr(state.store, "update_user"):
+        raise HTTPException(status_code=501, detail="Store does not support user updates.")
+    updated = await asyncio.to_thread(state.store.update_user, user_id=user_id, is_active=False)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"User not found: {user_id}")
+    state.audit_logger.log(
+        action="ADMIN_DEACTIVATE_USER",
+        resource=user_id,
+        user=admin_user,
+        ip_address=_get_client_ip(request),
+    )
+    return {"status": "deactivated", "user": updated}
 
 
 @app.get("/api/v1/laws")
@@ -538,14 +881,27 @@ async def list_laws(
     sector: Optional[str] = None,
     status_filter: Optional[str] = None,
     search: Optional[str] = None,
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
 
     def _fetch() -> list[dict[str, Any]]:
         try:
-            return list(state.store.list_acts(sector=sector, status=status_filter, search=search))
+            acts = list(
+                state.store.list_acts(
+                    sector=sector,
+                    status=status_filter,
+                    search=search,
+                    include_drafts=False,
+                )
+            )
+            return [a for a in acts if not a.get("is_draft")]
         except TypeError:
-            acts = list(state.store.list_acts())
+            try:
+                acts = list(state.store.list_acts(include_drafts=False))
+            except TypeError:
+                acts = list(state.store.list_acts())
+            acts = [a for a in acts if not a.get("is_draft")]
             if sector:
                 acts = [a for a in acts if a.get("sector") == sector]
             if status_filter:
@@ -563,15 +919,21 @@ async def list_laws(
 async def ingest_law_url(
     req: IngestUrlRequest,
     request: Request,
-    user: AuthUser = Depends(rbac_guard("admin", "analyst")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst")),
 ) -> dict[str, Any]:
     _ensure_ready()
+    if state.runtime_config.zero_egress_enforced:
+        raise HTTPException(
+            status_code=403,
+            detail="Zero-egress On-Prem горимд гадаад URL-аас татах хориотой (DOCX ашиглана уу).",
+        )
+    safe_url = _validate_legalinfo_url(req.url)
     try:
-        html = await asyncio.to_thread(fetch_legalinfo_html, req.url, req.use_playwright_fallback)
+        html = await asyncio.to_thread(fetch_legalinfo_html, safe_url, req.use_playwright_fallback)
         cleaned = await asyncio.to_thread(
             clean_legalinfo_html,
             html,
-            req.url,
+            safe_url,
             req.keep_tables,
             req.title_override,
             req.act_type,
@@ -579,12 +941,14 @@ async def ingest_law_url(
         summary = await asyncio.to_thread(_ingest_cleaned_act_sync, cleaned, False)
         state.audit_logger.log(
             action="INGEST_LAW_URL",
-            resource=req.url,
+            resource=safe_url,
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=_get_client_ip(request),
             details={"law_id": summary.get("law_id"), "provisions": summary.get("provisions_indexed")},
         )
         return {"status": "ingested", **summary}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -596,7 +960,7 @@ async def ingest_law_docx(
     act_type: str = Form("Хууль"),
     title_override: Optional[str] = Form(None),
     keep_tables: bool = Form(False),
-    user: AuthUser = Depends(rbac_guard("admin", "analyst")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst")),
 ) -> dict[str, Any]:
     _ensure_ready()
     try:
@@ -616,7 +980,7 @@ async def ingest_law_docx(
             action="INGEST_LAW_DOCX",
             resource=fname,
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=_get_client_ip(request),
             details={"provisions": summary.get("provisions_indexed")},
         )
         return {"status": "ingested", **summary}
@@ -638,9 +1002,10 @@ async def audit_draft_docx(
     keep_tables: bool = Form(False),
     save_findings: bool = Form(True),
     sector: Optional[str] = Form(None),
-    user: AuthUser = Depends(rbac_guard("admin", "analyst", "reader")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
+    _enforce_daily_quota(user)
     try:
         payload = await file.read()
         fname = file.filename or "draft_law.docx"
@@ -662,12 +1027,13 @@ async def audit_draft_docx(
             use_reranker=use_reranker,
             save_findings=save_findings,
             sector=sector,
+            user=user,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_DOCX",
             resource=fname,
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=_get_client_ip(request),
             details={"findings": report["summary"]["total_findings"]},
         )
         return report
@@ -690,9 +1056,10 @@ async def audit_draft_pdf(
     use_reranker: bool = Form(True),
     save_findings: bool = Form(True),
     sector: Optional[str] = Form(None),
-    user: AuthUser = Depends(rbac_guard("admin", "analyst", "reader")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
+    _enforce_daily_quota(user)
     try:
         payload = await file.read()
         fname = file.filename or "draft_law.pdf"
@@ -720,12 +1087,13 @@ async def audit_draft_pdf(
             use_reranker=use_reranker,
             save_findings=save_findings,
             sector=sector,
+            user=user,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_PDF",
             resource=fname,
             user=user,
-            ip_address=request.client.host if request.client else None,
+            ip_address=_get_client_ip(request),
             details={"findings": report["summary"]["total_findings"]},
         )
         return report
@@ -742,9 +1110,10 @@ async def audit_draft_pdf(
 async def audit_draft_text(
     request: Request,
     req: TextAuditRequest,
-    user: AuthUser = Depends(rbac_guard("admin", "analyst", "reader")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
+    _enforce_daily_quota(user)
     clean_text, footnotes = clean_raw_legal_text(req.raw_text)
     cleaned = CleanedAct(
         title=req.title or "Хуулийн төсөл",
@@ -767,12 +1136,13 @@ async def audit_draft_text(
         use_reranker=req.use_reranker,
         save_findings=req.save_findings,
         sector=req.sector,
+        user=user,
     )
     state.audit_logger.log(
         action="AUDIT_DRAFT_TEXT",
         resource=cleaned.title,
         user=user,
-        ip_address=request.client.host if request.client else None,
+        ip_address=_get_client_ip(request),
         details={"findings": report["summary"]["total_findings"]},
     )
     return report
@@ -789,18 +1159,22 @@ async def create_audit_job(
     use_llm: bool = Form(True),
     use_celery: bool = Form(False),
     sector: Optional[str] = Form(None),
-    user: AuthUser = Depends(rbac_guard("admin", "analyst", "reader")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
+    _enforce_daily_quota(user)
     if file is None and not (raw_text and raw_text.strip()):
         raise HTTPException(status_code=422, detail="Either .docx/.pdf file or raw_text must be provided.")
 
+    owner_id = None if user.id == "dev-local" else user.id
     payload: dict[str, Any] = {
         "threshold": threshold,
         "top_k": top_k,
         "use_llm": use_llm,
         "sector": sector,
         "draft_title": title or (file.filename if file else "Хуулийн төсөл"),
+        "user_id": owner_id,
+        "username": user.username,
     }
     if file is not None:
         file_bytes = await file.read()
@@ -817,16 +1191,17 @@ async def create_audit_job(
     else:
         payload["draft_text"] = raw_text
 
-    if use_celery:
-        job_id = await asyncio.to_thread(state.job_manager.submit_celery, payload, user.id)
+    celery_enabled = os.getenv("CELERY_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    if use_celery and celery_enabled:
+        job_id = await asyncio.to_thread(state.job_manager.submit_celery, payload, owner_id)
     else:
-        job_id = state.job_manager.submit_local_async(payload, user_id=user.id)
+        job_id = state.job_manager.submit_local_async(payload, user_id=owner_id)
 
     state.audit_logger.log(
         action="CREATE_AUDIT_JOB",
         resource=job_id,
         user=user,
-        ip_address=request.client.host if request.client else None,
+        ip_address=_get_client_ip(request),
     )
     return {
         "job_id": job_id,
@@ -836,20 +1211,39 @@ async def create_audit_job(
     }
 
 
+def _check_job_access(job: dict[str, Any], user: AuthUser) -> None:
+    if user.role == "admin":
+        return
+    job_uid = job.get("user_id")
+    if job_uid is not None and str(job_uid) != str(user.id):
+        raise HTTPException(status_code=403, detail="Өөр хэрэглэгчийн аудитын ажилд хандах эрхгүй.")
+
+
 @app.get("/api/v1/jobs/{job_id}")
-async def get_audit_job(job_id: str) -> dict[str, Any]:
+async def get_audit_job(
+    job_id: str,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
     _ensure_ready()
     job = await asyncio.to_thread(state.job_store.get_job, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    _check_job_access(job, user)
     return job
 
 
 @app.get("/api/v1/jobs/{job_id}/stream")
-async def stream_audit_job(job_id: str):
+async def stream_audit_job(
+    job_id: str,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+):
     _ensure_ready()
+    job = await asyncio.to_thread(state.job_store.get_job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    _check_job_access(job, user)
     return StreamingResponse(
-        stream_audit_job_events(state.job_store, job_id, poll_interval=0.1),
+        stream_audit_job_events(state.job_store, job_id, poll_interval=0.5, emit_heartbeats=True),
         media_type="text/event-stream",
     )
 
@@ -859,7 +1253,7 @@ async def review_finding(
     finding_id: str,
     req: ReviewFindingRequest,
     request: Request,
-    user: AuthUser = Depends(rbac_guard("admin", "analyst")),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst")),
 ) -> dict[str, Any]:
     _ensure_ready()
     updated: Optional[dict[str, Any]] = None
@@ -874,12 +1268,13 @@ async def review_finding(
         except Exception:
             updated = None
 
-    if updated is None and finding_id in state.findings_by_id:
+    if finding_id in state.findings_by_id:
         rec = state.findings_by_id[finding_id]
         rec["review_status"] = req.review_status
         rec["review_note"] = req.review_note
         rec["updated_at"] = datetime.now(timezone.utc).isoformat()
-        updated = rec
+        if updated is None:
+            updated = rec
 
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Finding not found: {finding_id}")
@@ -888,14 +1283,19 @@ async def review_finding(
         action="REVIEW_FINDING",
         resource=finding_id,
         user=user,
-        ip_address=request.client.host if request.client else None,
+        ip_address=_get_client_ip(request),
         details={"review_status": req.review_status},
     )
     return {"status": "updated", "finding": updated}
 
 
 @app.post("/api/v1/exports/mns5140/docx")
-async def export_mns5140_docx(audit_report: dict[str, Any]) -> Response:
+@limiter.limit("20/minute")
+async def export_mns5140_docx(
+    request: Request,
+    audit_report: dict[str, Any],
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> Response:
     _ensure_ready()
     data = await asyncio.to_thread(generate_mns5140_docx, audit_report)
     return Response(
@@ -906,7 +1306,12 @@ async def export_mns5140_docx(audit_report: dict[str, Any]) -> Response:
 
 
 @app.post("/api/v1/exports/mns5140/pdf")
-async def export_mns5140_pdf(audit_report: dict[str, Any]) -> Response:
+@limiter.limit("20/minute")
+async def export_mns5140_pdf(
+    request: Request,
+    audit_report: dict[str, Any],
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> Response:
     _ensure_ready()
     data = await asyncio.to_thread(generate_mns5140_pdf, audit_report)
     return Response(
@@ -917,9 +1322,12 @@ async def export_mns5140_pdf(audit_report: dict[str, Any]) -> Response:
 
 
 @app.post("/api/v1/exports/redline/docx")
+@limiter.limit("20/minute")
 async def export_redline_docx(
+    request: Request,
     file: UploadFile = File(...),
     findings_json: str = Form(...),
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> Response:
     _ensure_ready()
     try:
@@ -941,11 +1349,26 @@ async def export_redline_docx(
 
 
 @app.get("/api/v1/audits/history")
-async def get_audit_history(limit: int = 25) -> dict[str, Any]:
+async def get_audit_history(
+    limit: int = 25,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
     _ensure_ready()
     items: list[dict[str, Any]] = []
-    if state.audit_history:
-        items.extend(
+    if hasattr(state.store, "list_audit_runs"):
+        items = await asyncio.to_thread(
+            state.store.list_audit_runs,
+            user_id=None if user.id == "dev-local" else user.id,
+            is_admin=(user.role == "admin"),
+            limit=limit,
+        )
+    if not items and state.audit_history:
+        filtered = (
+            state.audit_history
+            if user.role == "admin"
+            else [r for r in state.audit_history if r.get("user_id") in {None, user.id}]
+        )
+        items = [
             {
                 "audit_id": r["audit_id"],
                 "draft_title": r["draft_title"],
@@ -953,19 +1376,39 @@ async def get_audit_history(limit: int = 25) -> dict[str, Any]:
                 "summary": r["summary"],
                 "created_at": r["created_at"],
             }
-            for r in state.audit_history[:limit]
-        )
-    if not items and hasattr(state.store, "list_audit_history"):
-        rows = await asyncio.to_thread(state.store.list_audit_history, limit)
-        items = rows
+            for r in filtered[:limit]
+        ]
     return {"history": items, "count": len(items)}
 
 
+def _load_audit_report_for_user(audit_id: str, user: AuthUser) -> Optional[dict[str, Any]]:
+    if hasattr(state.store, "get_audit_run"):
+        rec = state.store.get_audit_run(audit_id)
+        if rec is not None:
+            owner_id = rec.get("user_id")
+            if user.role != "admin" and owner_id is not None and str(owner_id) != str(user.id):
+                raise HTTPException(status_code=403, detail="Өөр хэрэглэгчийн аудитын тайланд хандах эрхгүй.")
+            rep = rec.get("report_json")
+            if isinstance(rep, dict):
+                return rep
+    mem = next((r for r in state.audit_history if r["audit_id"] == audit_id), None)
+    if mem is not None:
+        owner_id = mem.get("user_id")
+        if user.role != "admin" and owner_id is not None and str(owner_id) != str(user.id):
+            raise HTTPException(status_code=403, detail="Өөр хэрэглэгчийн аудитын тайланд хандах эрхгүй.")
+        return mem
+    return None
+
+
 @app.get("/api/v1/audits/compare")
-async def compare_audit_versions(v1_id: str, v2_id: str) -> dict[str, Any]:
+async def compare_audit_versions(
+    v1_id: str,
+    v2_id: str,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
     _ensure_ready()
-    r1 = next((r for r in state.audit_history if r["audit_id"] == v1_id), None)
-    r2 = next((r for r in state.audit_history if r["audit_id"] == v2_id), None)
+    r1 = await asyncio.to_thread(_load_audit_report_for_user, v1_id, user)
+    r2 = await asyncio.to_thread(_load_audit_report_for_user, v2_id, user)
     if r1 is None or r2 is None:
         raise HTTPException(status_code=404, detail="Comparison audit versions not found.")
 
@@ -992,6 +1435,35 @@ async def compare_audit_versions(v1_id: str, v2_id: str) -> dict[str, Any]:
         "remaining": remaining,
         "new": newly_added,
     }
+
+
+@app.delete("/api/v1/audits/{audit_id}")
+async def delete_audit_run_endpoint(
+    audit_id: str,
+    request: Request,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    existing = await asyncio.to_thread(_load_audit_report_for_user, audit_id, user)
+    deleted = False
+    if hasattr(state.store, "delete_audit_run"):
+        deleted = await asyncio.to_thread(
+            state.store.delete_audit_run,
+            audit_id,
+            user_id=None if user.id == "dev-local" else user.id,
+            is_admin=(user.role == "admin"),
+        )
+    before_len = len(state.audit_history)
+    state.audit_history = [r for r in state.audit_history if r.get("audit_id") != audit_id]
+    if existing is None and not deleted and len(state.audit_history) == before_len:
+        raise HTTPException(status_code=404, detail=f"Audit run not found: {audit_id}")
+    state.audit_logger.log(
+        action="DELETE_AUDIT_RUN",
+        resource=audit_id,
+        user=user,
+        ip_address=_get_client_ip(request),
+    )
+    return {"status": "deleted", "audit_id": audit_id}
 
 
 @app.get("/api/v1/admin/audit-logs")

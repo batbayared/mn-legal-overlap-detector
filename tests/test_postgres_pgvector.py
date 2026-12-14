@@ -7,11 +7,13 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import psycopg
 import pytest
 from alembic.config import Config
+from fastapi import HTTPException
 
 from alembic import command
 
@@ -19,12 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from ai.kg_analyzer import KnowledgeGraphAnalyzer  # noqa: E402
 from db.postgres_store import CandidateOverlapWithSource, PostgresLegalStore  # noqa: E402
 from mn_legal_overlap_mvp import EMBEDDING_DIM, CandidateOverlap, MongolianLegalParser  # noqa: E402
+from security.auth import AuthManager, AuthUser, DANSSOAdapter  # noqa: E402
+from security.cli import run_cli  # noqa: E402
 
 TEST_DSN = os.getenv(
     "TEST_DATABASE_URL",
-    "postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_db",
+    "postgresql://mn_legal:mn_legal_password@127.0.0.1:5432/mn_legal_test_db",
 )
 
 
@@ -54,10 +59,12 @@ def _unit_vec(seed: int, base: np.ndarray | None = None, noise_scale: float = 0.
 
 
 @pytest.fixture(scope="module")
-def pg_store() -> PostgresLegalStore:
+def pg_store() -> Any:
     cfg = _alembic_cfg(TEST_DSN)
     command.upgrade(cfg, "head")
-    return PostgresLegalStore(TEST_DSN)
+    store = PostgresLegalStore(TEST_DSN)
+    yield store
+    store.close()
 
 
 def test_store_rejects_sqlite_dsn():
@@ -98,8 +105,31 @@ def test_alembic_upgrade_downgrade_roundtrip():
             "users",
             "audit_logs",
             "api_usage_metrics",
+            "revoked_tokens",
+            "audit_runs",
         ):
             assert expected in tables
+
+        cur.execute(
+            """
+            SELECT column_name, column_default
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'legal_acts'
+            """
+        )
+        act_cols = {r[0]: r[1] for r in cur.fetchall()}
+        assert "enacted_date" in act_cols
+        assert "amendments_json" in act_cols
+
+        cur.execute(
+            """
+            SELECT column_default
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'role'
+            """
+        )
+        role_default = cur.fetchone()
+        assert role_default is not None and "reader" in str(role_default[0])
 
         cur.execute(
             """
@@ -361,4 +391,362 @@ def test_backup_restore_roundtrip(pg_store: PostgresLegalStore, tmp_path: Path):
         check=True,
     )
     assert "Restore completed" in restore_res.stdout
+    pg_store.close()
     assert pg_store.get_user_by_username(marker_username) is not None
+
+
+def test_connection_pool_reuse_and_init_schema(pg_store: PostgresLegalStore):
+    isolated = PostgresLegalStore(TEST_DSN)
+    try:
+        assert isolated.pool_stats()["initialized"] is False
+        isolated.init_schema()
+        # init_schema uses _connect_raw(), so pool remains uninitialized until first query
+        assert isolated.pool_stats()["initialized"] is False
+
+        isolated.stats()
+        stats1 = isolated.pool_stats()
+        assert stats1["initialized"] is True
+        assert stats1["pool_min"] == 2
+        assert stats1["pool_max"] == 20
+        assert stats1["pool_size"] >= 2
+
+        for _ in range(5):
+            isolated.stats()
+        stats2 = isolated.pool_stats()
+        assert stats2["pool_size"] <= 20
+    finally:
+        isolated.close()
+        assert isolated.pool_stats()["initialized"] is False
+
+
+def test_stable_uuid_upsert_draft_isolation_and_exclude_law_id(pg_store: PostgresLegalStore):
+    parser = MongolianLegalParser()
+    law_id = f"stable-{uuid.uuid4().hex[:8]}"
+    v1_text = (
+        "1 дүгээр зүйл. Зорилт\n"
+        "1.1. Төрийн байгууллага байгаль орчны хяналтыг тасралтгүй хэрэгжүүлнэ."
+    )
+    parsed_v1 = parser.parse(v1_text, "Тогтвортой UUID тест хууль")
+    vec1 = np.vstack([_unit_vec(501)])
+
+    act_id_1 = pg_store.upsert_act(
+        parsed=parsed_v1,
+        embeddings=vec1,
+        law_id=law_id,
+        source_url=f"https://legalinfo.mn/mn/detail?lawId={law_id}",
+        enacted_date="2025-01-15",
+        amendments=[{"date": "2025-06-01", "note": "Анхны нэмэлт"}],
+        sector="stable_test",
+        content_hash="hash-v1",
+    )
+
+    # Create a finding referencing act_id_1 to verify update does not delete/nullify it
+    draft_parsed = parser.parse("1 дүгээр зүйл. Төсөл\n1.1. Төрийн байгууллага байгаль орчны хяналтыг тасралтгүй хэрэгжүүлнэ.", "Төсөл")
+    draft_id = pg_store.upsert_act(parsed=draft_parsed, embeddings=vec1, is_draft=True, sector="stable_test")
+    pg_store.save_findings(
+        draft_act_id=draft_id,
+        findings=[
+            {
+                "draft_provision_code": "1.1",
+                "matched_act_id": act_id_1,
+                "matched_provision_code": "1.1",
+                "overlap_type": "EXACT_DUPLICATE",
+                "severity": "HIGH",
+            }
+        ],
+    )
+
+    # Re-upsert same law_id -> MUST reuse UUID and increment version
+    v2_text = (
+        "1 дүгээр зүйл. Зорилт\n"
+        "1.1. Төрийн эрх бүхий байгууллага байгаль орчны хяналтыг тасралтгүй хэрэгжүүлнэ.\n"
+        "1.2. Шинэ заалт."
+    )
+    parsed_v2 = parser.parse(v2_text, "Тогтвортой UUID тест хууль (шинэчилсэн)")
+    vecs2 = np.vstack([_unit_vec(501), _unit_vec(502)])
+    act_id_2 = pg_store.upsert_act(
+        parsed=parsed_v2,
+        embeddings=vecs2,
+        law_id=law_id,
+        amendments=[{"date": "2025-06-01", "note": "Анхны нэмэлт"}, {"date": "2026-01-10", "note": "Хоёр дахь"}],
+        sector="stable_test",
+        content_hash="hash-v2",
+    )
+    assert act_id_2 == act_id_1
+
+    # Draft isolation: include_drafts=False hides drafts, include_drafts=True reveals them
+    non_drafts = pg_store.list_acts(sector="stable_test")
+    assert all(not a["is_draft"] for a in non_drafts)
+    matched = [a for a in non_drafts if a["law_id"] == law_id]
+    assert len(matched) == 1
+    assert matched[0]["id"] == act_id_1
+    assert matched[0]["version"] == 2
+    assert matched[0]["enacted_date"] == "2025-01-15"
+    assert len(matched[0]["amendments_json"]) == 2
+    assert matched[0]["provision_count"] == 2
+
+    with_drafts = pg_store.list_acts(sector="stable_test", include_drafts=True)
+    assert any(a["id"] == draft_id and a["is_draft"] for a in with_drafts)
+
+    # Finding still references act_id_1 (not nulled by DELETE cascade)
+    with pg_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT matched_act_id::text FROM overlap_findings WHERE draft_act_id = %s::uuid", (draft_id,))
+        row = cur.fetchone()
+        assert row is not None and row[0] == act_id_1
+
+    # exclude_law_id excludes self-matches
+    self_excluded = pg_store.find_candidate_overlaps(
+        draft_provisions=parsed_v2.provisions,
+        draft_embeddings=vecs2,
+        draft_definitions=parsed_v2.definitions,
+        threshold=0.50,
+        top_k=3,
+        sector="stable_test",
+        exclude_law_id=law_id,
+    )
+    assert all(c.matched_act_id != act_id_1 for c in self_excluded)
+
+
+def test_audit_runs_persistence_isolation_and_purge(pg_store: PostgresLegalStore):
+    u1 = pg_store.upsert_user(
+        username=f"runner1_{uuid.uuid4().hex[:6]}",
+        hashed_password="h1",
+        role="lawyer",
+    )
+    u2 = pg_store.upsert_user(
+        username=f"runner2_{uuid.uuid4().hex[:6]}",
+        hashed_password="h2",
+        role="reader",
+    )
+
+    run1_id = str(uuid.uuid4())
+    run2_id = str(uuid.uuid4())
+    expired_id = str(uuid.uuid4())
+
+    pg_store.save_audit_run(
+        audit_id=run1_id,
+        draft_title="Төсөл 1",
+        report_json={"audit_id": run1_id, "findings": [{"id": "f1"}]},
+        summary_json={"total_findings": 1},
+        total_provisions=5,
+        source_format="docx",
+        user_id=u1["id"],
+        username=u1["username"],
+    )
+    pg_store.save_audit_run(
+        audit_id=run2_id,
+        draft_title="Төсөл 2",
+        report_json={"audit_id": run2_id, "findings": []},
+        summary_json={"total_findings": 0},
+        total_provisions=3,
+        source_format="text",
+        user_id=u2["id"],
+        username=u2["username"],
+    )
+    pg_store.save_audit_run(
+        audit_id=expired_id,
+        draft_title="Хугацаа дууссан төсөл",
+        report_json={"audit_id": expired_id},
+        summary_json={},
+        total_provisions=1,
+        user_id=u1["id"],
+        username=u1["username"],
+        retention_days=1,
+    )
+    with pg_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE audit_runs SET expires_at = NOW() - INTERVAL '1 day' WHERE id = %s::uuid", (expired_id,))
+        conn.commit()
+
+    assert pg_store.count_user_audits_today(u1["id"]) >= 2
+
+    u1_runs = pg_store.list_audit_runs(user_id=u1["id"], is_admin=False)
+    assert [r["id"] for r in u1_runs] == [run1_id]
+
+    admin_runs = pg_store.list_audit_runs(user_id=u1["id"], is_admin=True, limit=100)
+    admin_ids = {r["id"] for r in admin_runs}
+    assert run1_id in admin_ids and run2_id in admin_ids
+    assert expired_id not in admin_ids
+
+    fetched = pg_store.get_audit_run(run1_id)
+    assert fetched is not None
+    assert fetched["report_json"]["findings"] == [{"id": "f1"}]
+    assert pg_store.get_audit_run(expired_id) is None
+
+    # Non-admin cannot delete someone else's run
+    assert pg_store.delete_audit_run(run1_id, user_id=u2["id"], is_admin=False) is False
+    assert pg_store.delete_audit_run(run1_id, user_id=u1["id"], is_admin=False) is True
+    assert pg_store.get_audit_run(run1_id) is None
+
+    # Admin can delete any run
+    assert pg_store.delete_audit_run(run2_id, user_id=u1["id"], is_admin=True) is True
+
+    purged = pg_store.purge_expired_audit_runs()
+    assert purged >= 1
+
+
+def test_token_revocation_user_validation_and_dan_hardening(pg_store: PostgresLegalStore, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "pg-unit-test-secret-key-32-chars-ok!!")
+    mgr = AuthManager()
+
+    uname = f"lawyer_{uuid.uuid4().hex[:6]}"
+    db_user = pg_store.upsert_user(
+        username=uname,
+        hashed_password=mgr.hash_password("StrongPass!1"),
+        email=f"{uname}@legal.mn",
+        role="viewer",  # legacy role normalized to reader
+        daily_quota=75,
+        is_active=True,
+    )
+    assert db_user["role"] == "reader"
+
+    # Update role & quota via update_user, and confirm list_users hides hashed_password
+    updated = pg_store.update_user(db_user["id"], role="lawyer", daily_quota=250)
+    assert updated is not None and updated["role"] == "lawyer" and updated["daily_quota"] == 250
+    all_users = pg_store.list_users()
+    assert all("hashed_password" not in u for u in all_users)
+    assert any(u["id"] == db_user["id"] for u in all_users)
+
+    # Issue token with stale role/quota, verify validate_user_in_store refreshes from DB
+    stale_auth = AuthUser(id=db_user["id"], username=uname, role="reader", daily_quota=10)
+    tok = mgr.create_access_token(stale_auth)
+    claims = mgr.decode_token_claims(tok)
+    jti = claims["jti"]
+    assert jti and claims["exp"] is not None
+
+    refreshed = AuthManager.validate_user_in_store(claims["user"], jti, pg_store)
+    assert refreshed.role == "lawyer"
+    assert refreshed.daily_quota == 250
+
+    # Revoke token in DB -> validate_user_in_store raises 401
+    pg_store.revoke_token(jti, db_user["id"], claims["exp"])
+    assert pg_store.is_token_revoked(jti) is True
+    with pytest.raises(HTTPException) as exc_rev:
+        AuthManager.validate_user_in_store(claims["user"], jti, pg_store)
+    assert exc_rev.value.status_code == 401
+
+    # Deactivate user -> fresh token still rejected by validate_user_in_store
+    tok2 = mgr.create_access_token(stale_auth)
+    claims2 = mgr.decode_token_claims(tok2)
+    pg_store.update_user(db_user["id"], is_active=False)
+    with pytest.raises(HTTPException) as exc_inact:
+        AuthManager.validate_user_in_store(claims2["user"], claims2["jti"], pg_store)
+    assert exc_inact.value.status_code == 401
+
+    # In-memory fallback revocation without DB store
+    tok3 = mgr.create_access_token(stale_auth)
+    jti3 = mgr.decode_token_claims(tok3)["jti"]
+    mgr.revoke_jti(jti3)
+    with pytest.raises(HTTPException):
+        AuthManager.validate_user_in_store(AuthUser(id=db_user["id"], username=uname, role="lawyer"), jti3, None)
+
+    # DANSSOAdapter hardening checks
+    assert DANSSOAdapter.is_enabled() is False
+    monkeypatch.setenv("DAN_SSO_ENABLED", "true")
+    assert DANSSOAdapter.is_enabled() is True
+
+    signed = DANSSOAdapter.create_signed_state("dan-state-secret-123")
+    assert DANSSOAdapter.verify_signed_state(signed, "dan-state-secret-123") is True
+    assert DANSSOAdapter.verify_signed_state(signed + "tamper", "dan-state-secret-123") is False
+    assert DANSSOAdapter.verify_signed_state(signed, "dan-state-secret-123", max_age=-1) is False
+
+    adapter = DANSSOAdapter(client_id="cid", client_secret="csec")
+    assert "mock_profile" not in adapter.exchange_code_for_user.__code__.co_varnames
+    with pytest.raises(Exception, match="state"):
+        adapter.exchange_code_for_user("code-1", expected_state=signed, received_state="wrong")
+
+
+def test_list_kg_graph_for_active_acts_and_analyzer(pg_store: PostgresLegalStore):
+    parser = MongolianLegalParser()
+    law_id = f"kg-{uuid.uuid4().hex[:8]}"
+    text = (
+        "5 дугаар зүйл. Төрийн байгууллагын бүрэн эрх\n"
+        "5.1. Засгийн газар болон Сангийн яам нь Зөвшөөрөл, мэдэгдлийн тухай хуулийн дагуу тусгай зөвшөөрөл олгоно."
+    )
+    parsed = parser.parse(text, "KG Тестийн Хууль")
+    vecs = np.vstack([_unit_vec(777)])
+    act_id = pg_store.upsert_act(
+        parsed=parsed,
+        embeddings=vecs,
+        law_id=law_id,
+        source_url=f"https://legalinfo.mn/mn/detail?lawId={law_id}",
+        is_draft=False,
+        status="active",
+    )
+
+    graph = pg_store.list_kg_graph_for_active_acts()
+    matching = [g for g in graph if g["id"] == act_id]
+    assert len(matching) == 1
+    assert len(matching[0]["entities"]) == len(parsed.entities)
+    assert len(matching[0]["edges"]) == len(parsed.edges)
+    assert all(not g.get("is_draft", False) for g in graph)
+
+    # Confirm KnowledgeGraphAnalyzer consumes DB graph cleanly
+    draft = parser.parse(
+        "2 дугаар зүйл. Зөвшөөрөл\n2.1. Сангийн яам тусгай зөвшөөрлийг шинээр олгоно.",
+        "Шинэ Төсөл",
+    )
+    insights = KnowledgeGraphAnalyzer().analyze(draft, graph)
+    assert isinstance(insights, list)
+
+
+def test_security_cli_user_management(pg_store: PostgresLegalStore, capsys: pytest.CaptureFixture[str]):
+    admin_name = f"cli_admin_{uuid.uuid4().hex[:6]}"
+    lawyer_name = f"cli_lawyer_{uuid.uuid4().hex[:6]}"
+
+    assert (
+        run_cli(
+            ["create-admin", "--username", admin_name, "--password", "AdmPass!99", "--daily-quota", "700"],
+            store=pg_store,
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "create-user",
+                "--username",
+                lawyer_name,
+                "--password",
+                "LawPass!99",
+                "--role",
+                "lawyer",
+                "--email",
+                f"{lawyer_name}@legal.mn",
+                "--daily-quota",
+                "120",
+            ],
+            store=pg_store,
+        )
+        == 0
+    )
+
+    adm = pg_store.get_user_by_username(admin_name)
+    law = pg_store.get_user_by_username(lawyer_name)
+    assert adm is not None and adm["role"] == "admin" and adm["daily_quota"] == 700
+    assert law is not None and law["role"] == "lawyer" and law["daily_quota"] == 120
+    assert AuthManager.verify_password("LawPass!99", law["hashed_password"]) is True
+
+    assert run_cli(["list-users"], store=pg_store) == 0
+    out = capsys.readouterr().out
+    assert admin_name in out and lawyer_name in out
+    assert "hashed_password" not in out
+
+    assert run_cli(["deactivate-user", "--username", lawyer_name], store=pg_store) == 0
+    law_after = pg_store.get_user_by_username(lawyer_name)
+    assert law_after is not None and law_after["is_active"] is False
+
+    # Missing user returns exit code 1
+    assert run_cli(["deactivate-user", "--username", "nonexistent_user_xyz"], store=pg_store) == 1
+
+    # Also verify `python -m security.cli` entrypoint
+    env = os.environ.copy()
+    env["DATABASE_URL"] = TEST_DSN
+    proc = subprocess.run(
+        [sys.executable, "-m", "security.cli", "list-users"],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert admin_name in proc.stdout
