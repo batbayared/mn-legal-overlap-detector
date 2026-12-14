@@ -7,981 +7,417 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <style>
-    :root {
-      --bg: #f4f6fa;
-      --surface: #ffffff;
-      --surface-alt: #f8fafc;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --text-muted: #475569;
-      --primary: #1d4ed8;
-      --primary-hover: #1e40af;
-      --primary-soft: #eff6ff;
-      --high: #dc2626;
-      --high-bg: #fef2f2;
-      --high-border: #fecaca;
-      --medium: #d97706;
-      --medium-bg: #fffbeb;
-      --medium-border: #fde68a;
-      --low: #0284c7;
-      --low-bg: #f0f9ff;
-      --low-border: #bae6fd;
-      --ok: #059669;
-      --ok-bg: #ecfdf5;
-      --diff-draft-bg: #fef08a;
-      --diff-draft-text: #854d0e;
-      --diff-active-bg: #bbf7d0;
-      --diff-active-text: #14532d;
-      --diff-shared-bg: #e0e7ff;
-      --diff-shared-text: #1e3a8a;
-      --radius: 12px;
-      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.04);
-    }
-
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: 'Noto Sans', 'Inter', system-ui, -apple-system, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.55;
-    }
-
-    .topbar {
-      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
-      color: #fff;
-      padding: 18px 28px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.18);
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-    }
-
-    .brand-badge {
-      width: 44px;
-      height: 44px;
-      border-radius: 10px;
-      background: rgba(255, 255, 255, 0.14);
-      border: 1px solid rgba(255, 255, 255, 0.25);
-      display: grid;
-      place-items: center;
-      font-size: 22px;
-    }
-
-    .brand h1 {
-      margin: 0;
-      font-size: 1.15rem;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-    }
-
-    .brand p {
-      margin: 2px 0 0;
-      font-size: 0.82rem;
-      color: #cbd5e1;
-    }
-
-    .status-pills {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }
-
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      background: rgba(255, 255, 255, 0.12);
-      border: 1px solid rgba(255, 255, 255, 0.2);
-      color: #f8fafc;
-    }
-
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #22c55e;
-      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
-    }
-
-    .container {
-      max-width: 1360px;
-      margin: 24px auto;
-      padding: 0 20px 48px;
-    }
-
-    .control-grid {
-      display: grid;
-      grid-template-columns: 1.4fr 1fr;
-      gap: 20px;
-      margin-bottom: 22px;
-    }
-
-    @media (max-width: 960px) {
-      .control-grid { grid-template-columns: 1fr; }
-    }
-
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      padding: 20px;
-    }
-
-    .dropzone {
-      border: 2px dashed #94a3b8;
-      border-radius: 10px;
-      padding: 26px 20px;
-      text-align: center;
-      background: var(--surface-alt);
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }
-
-    .dropzone.dragover, .dropzone:hover {
-      border-color: var(--primary);
-      background: var(--primary-soft);
-    }
-
-    .dropzone input[type="file"] {
-      display: none;
-    }
-
-    .dropzone-title {
-      font-weight: 700;
-      font-size: 1rem;
-      color: var(--text);
-      margin-bottom: 4px;
-    }
-
-    .dropzone-sub {
-      font-size: 0.85rem;
-      color: var(--text-muted);
-    }
-
-    .selected-file {
-      margin-top: 12px;
-      padding: 8px 12px;
-      border-radius: 8px;
-      background: #eff6ff;
-      color: #1e3a8a;
-      font-size: 0.85rem;
-      font-weight: 600;
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .settings-row {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-
-    .field-label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 0.86rem;
-      font-weight: 600;
-      color: var(--text);
-      margin-bottom: 6px;
-    }
-
-    input[type="range"] {
-      width: 100%;
-      accent-color: var(--primary);
-    }
-
-    .toggle-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 10px 12px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--surface-alt);
-      font-size: 0.86rem;
-      font-weight: 600;
-    }
-
-    .btn-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 6px;
-    }
-
-    .btn {
-      border: 1px solid transparent;
-      border-radius: 8px;
-      padding: 10px 16px;
-      font-size: 0.88rem;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      transition: all 0.15s ease;
-    }
-
-    .btn-primary {
-      background: var(--primary);
-      color: #fff;
-      flex: 1;
-      justify-content: center;
-    }
-    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
-    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
-
-    .btn-secondary {
-      background: #fff;
-      color: var(--text);
-      border-color: var(--border);
-    }
-    .btn-secondary:hover:not(:disabled) { background: var(--surface-alt); }
-    .btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
-
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(6, 1fr);
-      gap: 12px;
-      margin-bottom: 20px;
-    }
-
-    @media (max-width: 1100px) {
-      .kpi-grid { grid-template-columns: repeat(3, 1fr); }
-    }
-    @media (max-width: 640px) {
-      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
-    }
-
-    .kpi-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 14px 16px;
-      box-shadow: var(--shadow);
-    }
-
-    .kpi-label {
-      font-size: 0.76rem;
-      color: var(--text-muted);
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-    }
-
-    .kpi-value {
-      font-size: 1.65rem;
-      font-weight: 700;
-      margin-top: 4px;
-      color: var(--text);
-    }
-
-    .kpi-card.kpi-high .kpi-value { color: var(--high); }
-    .kpi-card.kpi-dup .kpi-value { color: #b91c1c; }
-    .kpi-card.kpi-contra .kpi-value { color: #d97706; }
-
-    .filter-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-
-    .filter-pills {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-
-    .filter-btn {
-      padding: 7px 13px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text-muted);
-      font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-
-    .filter-btn.active {
-      background: #0f172a;
-      color: #fff;
-      border-color: #0f172a;
-    }
-
-    .finding-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-left: 5px solid var(--primary);
-      border-radius: var(--radius);
-      box-shadow: var(--shadow);
-      margin-bottom: 18px;
-      overflow: hidden;
-    }
-
-    .finding-card.sev-HIGH { border-left-color: var(--high); }
-    .finding-card.sev-MEDIUM { border-left-color: var(--medium); }
-    .finding-card.sev-LOW { border-left-color: var(--low); }
-
-    .finding-head {
-      padding: 14px 18px;
-      background: var(--surface-alt);
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .badge-group {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .badge {
-      padding: 4px 10px;
-      border-radius: 6px;
-      font-size: 0.75rem;
-      font-weight: 700;
-    }
-
-    .badge-HIGH { background: var(--high-bg); color: var(--high); border: 1px solid var(--high-border); }
-    .badge-MEDIUM { background: var(--medium-bg); color: var(--medium); border: 1px solid var(--medium-border); }
-    .badge-LOW { background: var(--low-bg); color: var(--low); border: 1px solid var(--low-border); }
-    .badge-type { background: #e2e8f0; color: #1e293b; }
-
-    .sim-meter {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      color: var(--text-muted);
-    }
-
-    .sim-bar {
-      width: 84px;
-      height: 7px;
-      border-radius: 999px;
-      background: #e2e8f0;
-      overflow: hidden;
-    }
-
-    .sim-bar > span {
-      display: block;
-      height: 100%;
-      background: linear-gradient(90deg, #2563eb, #dc2626);
-    }
-
-    .diff-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      border-bottom: 1px solid var(--border);
-    }
-
-    @media (max-width: 840px) {
-      .diff-grid { grid-template-columns: 1fr; }
-    }
-
-    .diff-pane {
-      padding: 16px 18px;
-    }
-
-    .diff-pane:first-child {
-      border-right: 1px solid var(--border);
-      background: #fffdf7;
-    }
-
-    .diff-pane-title {
-      font-size: 0.78rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-      color: var(--text-muted);
-      margin-bottom: 8px;
-      display: flex;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .diff-text {
-      font-size: 0.92rem;
-      line-height: 1.68;
-      color: #0f172a;
-    }
-
-    .tok-shared {
-      background: var(--diff-shared-bg);
-      color: var(--diff-shared-text);
-      padding: 1px 3px;
-      border-radius: 4px;
-    }
-
-    .tok-draft-only {
-      background: var(--diff-draft-bg);
-      color: var(--diff-draft-text);
-      padding: 1px 3px;
-      border-radius: 4px;
-    }
-
-    .tok-active-only {
-      background: var(--diff-active-bg);
-      color: var(--diff-active-text);
-      padding: 1px 3px;
-      border-radius: 4px;
-    }
-
-    .finding-body {
-      padding: 14px 18px 18px;
-      display: grid;
-      gap: 12px;
-    }
-
-    .reasoning-box {
-      font-size: 0.88rem;
-      color: #334155;
-      background: #f8fafc;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 14px;
-    }
-
-    .revision-box {
-      background: #ecfdf5;
-      border: 1px solid #a7f3d0;
-      border-radius: 8px;
-      padding: 12px 14px;
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .revision-text {
-      font-size: 0.89rem;
-      font-weight: 600;
-      color: #065f46;
-    }
-
-    .copy-btn {
-      flex-shrink: 0;
-      border: 1px solid #10b981;
-      background: #fff;
-      color: #047857;
-      border-radius: 6px;
-      padding: 6px 11px;
-      font-size: 0.78rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .copy-btn:hover { background: #d1fae5; }
-
-    .laws-panel {
-      margin-top: 24px;
-    }
-
-    .laws-list {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-      gap: 12px;
-      margin-top: 12px;
-    }
-
-    .law-item {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px 14px;
-      background: var(--surface-alt);
-      font-size: 0.84rem;
-    }
-
-    .empty-state {
-      text-align: center;
-      padding: 46px 20px;
-      color: var(--text-muted);
-      background: var(--surface);
-      border: 1px dashed var(--border);
-      border-radius: var(--radius);
-    }
-
-    .toast {
-      position: fixed;
-      bottom: 22px;
-      right: 22px;
-      background: #0f172a;
-      color: #fff;
-      padding: 10px 16px;
-      border-radius: 8px;
-      font-size: 0.85rem;
-      font-weight: 600;
-      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.25);
-      display: none;
-      z-index: 999;
-    }
-
-    .spinner {
-      width: 16px;
-      height: 16px;
-      border: 2px solid rgba(255, 255, 255, 0.35);
-      border-top-color: #fff;
-      border-radius: 50%;
-      animation: spin 0.7s linear infinite;
-      display: none;
-    }
-
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
+  <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-badge">⚖️</div>
+      <div class="brand-badge" aria-hidden="true">⚖️</div>
       <div>
         <h1>Монгол Улсын Хууль Тогтоомжийн Давхардал Илрүүлэх AI Систем</h1>
-        <p>Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлд үндэслэсэн автомат шинжилгээ</p>
+        <p>Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлд үндэслэсэн автомат шинжилгээ • v2.0</p>
       </div>
     </div>
-    <div class="status-pills">
-      <span class="pill" id="status-pill"><span class="dot"></span> Холболт шалгаж байна...</span>
-      <span class="pill" id="corpus-pill">Индекс: — хууль / — заалт</span>
+
+    <div class="topbar-right">
+      <div class="status-pills">
+        <span class="pill" id="status-pill"><span class="dot"></span> Холболт шалгаж байна...</span>
+        <span class="pill" id="corpus-pill">Индекс: — хууль / — заалт</span>
+      </div>
+
+      <div class="auth-bar" id="auth-bar">
+        <span class="auth-badge" id="auth-user-badge">👤 Уншигч / Зочин</span>
+        <button type="button" class="btn-auth" id="open-login-btn">🔐 Нэвтрэх</button>
+        <button type="button" class="btn-auth btn-auth-logout" id="logout-btn" style="display:none;">Гарах</button>
+      </div>
     </div>
   </header>
 
+  <nav class="main-nav" aria-label="Үндсэн цэс">
+    <div class="main-nav-inner">
+      <button type="button" class="nav-tab active" data-tab="audit">🔍 Төсөл шалгах</button>
+      <button type="button" class="nav-tab" data-tab="history">🕘 Түүх &amp; Хувилбар</button>
+      <button type="button" class="nav-tab" data-tab="admin">🏛️ Админ &amp; Хуулийн сан</button>
+    </div>
+  </nav>
+
   <main class="container">
-    <section class="control-grid">
-      <div class="card">
-        <div class="dropzone" id="dropzone">
-          <input type="file" id="file-input" accept=".docx" />
-          <div class="dropzone-title">Хуулийн төслийн .docx файл чирж оруулах эсвэл дарж сонгох</div>
-          <div class="dropzone-sub">Бүлэг → Зүйл → Хэсэг → Заалт бүтцээр задалж, хүчин төгөлдөр хуулиудтай тулгана</div>
-          <div class="selected-file" id="selected-file">
-            <span id="selected-file-name"></span>
-            <span id="selected-file-size"></span>
+    <!-- TAB 1: AUDIT WORKSPACE -->
+    <section class="tab-panel active" id="tab-audit">
+      <section class="control-grid">
+        <div class="card input-card">
+          <div class="input-mode-switch" role="tablist" aria-label="Оролтын хэлбэр">
+            <button type="button" class="mode-btn active" data-input-mode="file" id="mode-file-btn">
+              📄 Файл оруулах (.docx / .pdf)
+            </button>
+            <button type="button" class="mode-btn" data-input-mode="text" id="mode-text-btn">
+              ✍️ Текст хуулах (Paste Text)
+            </button>
+          </div>
+
+          <div id="input-mode-file">
+            <div class="dropzone" id="dropzone">
+              <input type="file" id="file-input" accept=".docx,.pdf" />
+              <div class="dropzone-title">Хуулийн төслийн .docx эсвэл .pdf файл чирж оруулах эсвэл дарж сонгох</div>
+              <div class="dropzone-sub">Бүлэг → Зүйл → Хэсэг → Заалт бүтцээр задалж, хүчин төгөлдөр хуулиудтай тулгана</div>
+              <div class="selected-file" id="selected-file">
+                <span id="selected-file-name"></span>
+                <span id="selected-file-size"></span>
+              </div>
+            </div>
+          </div>
+
+          <div id="input-mode-text" style="display:none;">
+            <div class="form-group">
+              <label class="field-label" for="paste-title-input">
+                <span>Хуулийн төслийн нэр</span>
+              </label>
+              <input
+                type="text"
+                id="paste-title-input"
+                class="text-input"
+                placeholder="Жнь: Уул уурхайн нөхөн сэргээлтийн тухай хуулийн төсөл"
+              />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="field-label" for="paste-text-area">
+                <span>Хуулийн төслийн эх бичвэр (Зүйл, хэсэг, заалт)</span>
+              </label>
+              <textarea
+                id="paste-text-area"
+                class="text-area"
+                rows="7"
+                placeholder="1 дүгээр зүйл. Хуулийн зорилт&#10;1.1. Энэ хуулийн зорилт нь..."
+              ></textarea>
+            </div>
           </div>
         </div>
+
+        <div class="card settings-row">
+          <div>
+            <label class="field-label" for="sector-select">
+              <span>Салбарын шүүлтүүр (Sector)</span>
+            </label>
+            <select id="sector-select" class="select-input">
+              <option value="">Бүх салбар</option>
+              <option value="Байгаль орчин">Байгаль орчин</option>
+              <option value="Зөвшөөрөл ба бизнес">Зөвшөөрөл ба бизнес</option>
+              <option value="Татвар ба санхүү">Татвар ба санхүү</option>
+              <option value="Төрийн алба ба эрх зүй">Төрийн алба ба эрх зүй</option>
+              <option value="Хөдөлмөр ба нийгмийн хамгаалалт">Хөдөлмөр ба нийгмийн хамгаалалт</option>
+              <option value="Эрүүл мэнд ба боловсрол">Эрүүл мэнд ба боловсрол</option>
+              <option value="Дэд бүтэц ба уул уурхай">Дэд бүтэц ба уул уурхай</option>
+              <option value="Гадаад харилцаа ба гэрээ">Гадаад харилцаа ба гэрээ</option>
+              <option value="Бусад">Бусад</option>
+            </select>
+          </div>
+
+          <div>
+            <div class="field-label">
+              <span>Төстэй байдлын босго (Cosine Threshold)</span>
+              <span id="threshold-val">0.62</span>
+            </div>
+            <input type="range" id="threshold-slider" min="0.40" max="0.95" step="0.02" value="0.62" />
+          </div>
+
+          <label class="toggle-row">
+            <span>OpenRouter AI Хууль зүйн шинжээч ашиглах</span>
+            <input type="checkbox" id="use-llm-toggle" checked />
+          </label>
+
+          <label class="toggle-row">
+            <span>Шууд явцын горим (Async SSE)</span>
+            <input type="checkbox" id="use-sse-toggle" />
+          </label>
+
+          <div class="sse-progress-wrap" id="sse-progress-wrap" style="display:none;">
+            <div class="sse-progress-head">
+              <span id="sse-progress-text">Шалгалт эхэлж байна...</span>
+              <span id="sse-progress-pct">0%</span>
+            </div>
+            <div class="sse-progress-track">
+              <div class="sse-progress-bar" id="sse-progress-bar" style="width:0%;"></div>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="run-audit-btn" disabled>
+              <span class="spinner" id="audit-spinner"></span>
+              <span id="audit-btn-label">🔍 Төсөл шалгах (Audit)</span>
+            </button>
+            <button type="button" class="btn btn-secondary" id="demo-btn">✨ Демо горим</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mandatory Preliminary-Analysis Disclaimer Banner -->
+      <div class="disclaimer-banner" id="disclaimer-banner" role="note">
+        <span class="disclaimer-icon" aria-hidden="true">⚠️</span>
+        <span>
+          Анхааруулга: Энэхүү AI шинжилгээний дүгнэлт нь урьчилсан лавлагаа бөгөөд албан ёсны хууль зүйн дүгнэлтийг орлохгүй; хуулийн шинжээч заавал хянаж баталгаажуулна.
+        </span>
       </div>
 
-      <div class="card settings-row">
-        <div>
-          <div class="field-label">
-            <span>Төстэй байдлын босго (Cosine Threshold)</span>
-            <span id="threshold-val">0.62</span>
-          </div>
-          <input type="range" id="threshold-slider" min="0.40" max="0.95" step="0.02" value="0.62" />
+      <section class="kpi-grid" id="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Шалгасан заалт</div>
+          <div class="kpi-value" id="kpi-provs">0</div>
         </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Нийт илэрц</div>
+          <div class="kpi-value" id="kpi-total">0</div>
+        </div>
+        <div class="kpi-card kpi-high">
+          <div class="kpi-label">Өндөр эрсдэл (HIGH)</div>
+          <div class="kpi-value" id="kpi-high">0</div>
+        </div>
+        <div class="kpi-card kpi-dup">
+          <div class="kpi-label">Шууд давхардал</div>
+          <div class="kpi-value" id="kpi-dup">0</div>
+        </div>
+        <div class="kpi-card kpi-contra">
+          <div class="kpi-label">Хэм хэмжээний зөрчил</div>
+          <div class="kpi-value" id="kpi-contra">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Чиг үүрэг &amp; Нэр томьёо</div>
+          <div class="kpi-value" id="kpi-other">0</div>
+        </div>
+      </section>
 
-        <label class="toggle-row">
-          <span>OpenRouter AI Хууль зүйн шинжээч ашиглах</span>
-          <input type="checkbox" id="use-llm-toggle" checked />
-        </label>
-
-        <div class="btn-row">
-          <button class="btn btn-primary" id="run-audit-btn" disabled>
-            <span class="spinner" id="audit-spinner"></span>
-            <span id="audit-btn-label">🔍 Төсөл шалгах (Audit)</span>
+      <section class="results-toolbar card">
+        <div class="subtab-pills" id="result-subtabs" role="tablist">
+          <button type="button" class="subtab-btn active" data-subtab="findings">
+            Давхардал ба Зөрчил <span class="count-chip" id="chip-findings">0</span>
           </button>
-          <button class="btn btn-secondary" id="demo-btn">✨ Демо горим</button>
-          <button class="btn btn-secondary" id="download-json-btn" disabled>⬇️ JSON татах</button>
+          <button type="button" class="subtab-btn" data-subtab="gaps">
+            Хуулийн хийдэл (Gaps) <span class="count-chip" id="chip-gaps">0</span>
+          </button>
+          <button type="button" class="subtab-btn" data-subtab="kg">
+            Чиг үүргийн граф (KG Insights) <span class="count-chip" id="chip-kg">0</span>
+          </button>
+          <button type="button" class="subtab-btn" data-subtab="zzs">
+            Дагалдах хууль &amp; ЗЗС <span class="count-chip" id="chip-zzs">0</span>
+          </button>
+        </div>
+
+        <div class="export-actions">
+          <button type="button" class="btn btn-export" id="export-mns-docx-btn" disabled>📄 MNS 5140-2021 .docx</button>
+          <button type="button" class="btn btn-export" id="export-mns-pdf-btn" disabled>📕 MNS 5140-2021 .pdf</button>
+          <button type="button" class="btn btn-export" id="export-redline-docx-btn" disabled>🖍️ Redline .docx</button>
+          <button type="button" class="btn btn-secondary" id="download-json-btn" disabled>⬇️ JSON татах</button>
+        </div>
+      </section>
+
+      <div id="draft-meta-bar" class="draft-meta-bar">
+        <div id="draft-title-label" class="draft-title-label"></div>
+      </div>
+
+      <!-- Sub-tab 1: Findings -->
+      <section class="subtab-panel active" id="subtab-findings">
+        <section class="filter-bar">
+          <div class="filter-pills" id="filter-pills">
+            <button type="button" class="filter-btn active" data-filter="ALL">Бүгд</button>
+            <button type="button" class="filter-btn" data-filter="HIGH">🔴 Өндөр эрсдэл (HIGH)</button>
+            <button type="button" class="filter-btn" data-filter="EXACT_DUPLICATE">Шууд давхардал</button>
+            <button type="button" class="filter-btn" data-filter="NORM_CONTRADICTION">Хэм хэмжээний зөрчил</button>
+            <button type="button" class="filter-btn" data-filter="TERM_CONFLICT">Нэр томьёоны зөрүү</button>
+            <button type="button" class="filter-btn" data-filter="MANDATE_OVERLAP">Чиг үүргийн давхцал</button>
+          </div>
+        </section>
+
+        <section id="results-container">
+          <div class="empty-state">
+            <strong>Шинжилгээ эхлүүлэхэд бэлэн байна.</strong><br />
+            Хуулийн төслийн <code>.docx</code> / <code>.pdf</code> файл оруулах эсвэл эх бичвэр хуулж <em>Төсөл шалгах</em> товчийг дарна уу, эсхүл <em>Демо горим</em>-оор жишээ харна уу.
+          </div>
+        </section>
+      </section>
+
+      <!-- Sub-tab 2: Gaps -->
+      <section class="subtab-panel" id="subtab-gaps">
+        <div id="gaps-container">
+          <div class="empty-state">Шинжилгээ хийсний дараа хуулийн хийдлийн (ХТтХ) дүгнэлт энд харагдана.</div>
+        </div>
+      </section>
+
+      <!-- Sub-tab 3: KG Insights -->
+      <section class="subtab-panel" id="subtab-kg">
+        <div id="kg-container">
+          <div class="empty-state">Шинжилгээ хийсний дараа төрийн байгууллагуудын чиг үүргийн давхцал ба олон шатлалт нөлөөллийн граф энд харагдана.</div>
+        </div>
+      </section>
+
+      <!-- Sub-tab 4: ZZS & Companion Bills -->
+      <section class="subtab-panel" id="subtab-zzs">
+        <div id="zzs-container">
+          <div class="empty-state">Шинжилгээ хийсний дараа Зарчмын зөрүүтэй санал (ЗЗС) болон дагалдах хуулийн өөрчлөлтийн төсөл энд харагдана.</div>
+        </div>
+      </section>
+    </section>
+
+    <!-- TAB 2: AUDIT HISTORY & VERSION COMPARISON -->
+    <section class="tab-panel" id="tab-history">
+      <div class="card section-card">
+        <div class="section-head">
+          <div>
+            <h2>🔄 Хувилбарын харьцуулалт (v1 vs v2)</h2>
+            <p class="section-sub">Төслийн өмнөх болон шинэ хувилбарыг сонгон шийдвэрлэгдсэн, хэвээр үлдсэн, шинээр үүссэн зөрчлүүдийг харьцуулна.</p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="refresh-history-btn">🔄 Түүх шинэчлэх</button>
+        </div>
+
+        <div class="compare-controls">
+          <div class="form-group">
+            <label class="field-label" for="compare-v1-select"><span>Хувилбар 1 (Өмнөх)</span></label>
+            <select id="compare-v1-select" class="select-input">
+              <option value="">— Хувилбар сонгох —</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="compare-v2-select"><span>Хувилбар 2 (Шинэ)</span></label>
+            <select id="compare-v2-select" class="select-input">
+              <option value="">— Хувилбар сонгох —</option>
+            </select>
+          </div>
+          <div class="compare-btn-wrap">
+            <button type="button" class="btn btn-primary" id="compare-btn">⚖️ Хувилбар харьцуулах</button>
+          </div>
+        </div>
+
+        <div id="compare-results"></div>
+      </div>
+
+      <div class="card section-card" style="margin-top: 20px;">
+        <div class="section-head">
+          <div>
+            <h2>🕘 Шалгалтын түүх</h2>
+            <p class="section-sub">Өмнө хийгдсэн хуулийн төслийн шинжилгээний бүртгэл</p>
+          </div>
+        </div>
+        <div id="history-list">
+          <div class="empty-state">Түүх ачаалж байна...</div>
         </div>
       </div>
     </section>
 
-    <section class="kpi-grid" id="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Шалгасан заалт</div>
-        <div class="kpi-value" id="kpi-provs">0</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Нийт илэрц</div>
-        <div class="kpi-value" id="kpi-total">0</div>
-      </div>
-      <div class="kpi-card kpi-high">
-        <div class="kpi-label">Өндөр эрсдэл (HIGH)</div>
-        <div class="kpi-value" id="kpi-high">0</div>
-      </div>
-      <div class="kpi-card kpi-dup">
-        <div class="kpi-label">Шууд давхардал</div>
-        <div class="kpi-value" id="kpi-dup">0</div>
-      </div>
-      <div class="kpi-card kpi-contra">
-        <div class="kpi-label">Хэм хэмжээний зөрчил</div>
-        <div class="kpi-value" id="kpi-contra">0</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Чиг үүрэг & Нэр томьёо</div>
-        <div class="kpi-value" id="kpi-other">0</div>
-      </div>
-    </section>
+    <!-- TAB 3: ADMIN & CORPUS CONSOLE -->
+    <section class="tab-panel" id="tab-admin">
+      <div class="admin-grid">
+        <div class="card section-card">
+          <div class="section-head">
+            <div>
+              <h2>📥 Legalinfo.mn-ээс хууль татаж индекслэх</h2>
+              <p class="section-sub"><code>https://legalinfo.mn/mn/detail?lawId=...</code> холбоосоор хүчин төгөлдөр хууль шинээр нэмэх буюу шинэчилнэ.</p>
+            </div>
+          </div>
 
-    <section class="filter-bar">
-      <div class="filter-pills" id="filter-pills">
-        <button class="filter-btn active" data-filter="ALL">Бүгд</button>
-        <button class="filter-btn" data-filter="HIGH">🔴 Өндөр эрсдэл (HIGH)</button>
-        <button class="filter-btn" data-filter="EXACT_DUPLICATE">Шууд давхардал</button>
-        <button class="filter-btn" data-filter="NORM_CONTRADICTION">Хэм хэмжээний зөрчил</button>
-        <button class="filter-btn" data-filter="TERM_CONFLICT">Нэр томьёоны зөрүү</button>
-        <button class="filter-btn" data-filter="MANDATE_OVERLAP">Чиг үүргийн давхцал</button>
-      </div>
-      <div id="draft-title-label" style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);"></div>
-    </section>
+          <form id="ingest-form" class="ingest-form">
+            <div class="form-group">
+              <label class="field-label" for="ingest-url-input"><span>Legalinfo.mn URL</span></label>
+              <input
+                type="url"
+                id="ingest-url-input"
+                class="text-input"
+                placeholder="https://legalinfo.mn/mn/detail?lawId=16530780109311"
+                required
+              />
+            </div>
+            <div class="ingest-row">
+              <div class="form-group" style="flex:1;">
+                <label class="field-label" for="ingest-act-type-select"><span>Актын төрөл</span></label>
+                <select id="ingest-act-type-select" class="select-input">
+                  <option value="Хууль">Хууль</option>
+                  <option value="УИХ-ын тогтоол">УИХ-ын тогтоол</option>
+                  <option value="Засгийн газрын тогтоол">Засгийн газрын тогтоол</option>
+                  <option value="Сайдын тушаал">Сайдын тушаал</option>
+                </select>
+              </div>
+              <div class="ingest-btn-wrap">
+                <button type="submit" class="btn btn-primary" id="ingest-submit-btn">📥 Индекслэх</button>
+              </div>
+            </div>
+            <div id="ingest-status-box" class="ingest-status-box" style="display:none;"></div>
+          </form>
+        </div>
 
-    <section id="results-container">
-      <div class="empty-state">
-        <strong>Шинжилгээ эхлүүлэхэд бэлэн байна.</strong><br />
-        Хуулийн төслийн <code>.docx</code> файл оруулаад <em>Төсөл шалгах</em> товчийг дарна уу эсвэл <em>Демо горим</em>-оор жишээ харна уу.
+        <div class="card section-card">
+          <div class="section-head">
+            <div>
+              <h2>🛡️ Аюулгүй байдал ба Хяналтын бүртгэл (Audit Logs)</h2>
+              <p class="section-sub">Системийн хандалт, шүүлт, баталгаажуулалтын үйлдлийн лог</p>
+            </div>
+            <button type="button" class="btn btn-secondary" id="refresh-logs-btn">🔄 Шинэчлэх</button>
+          </div>
+          <div id="audit-logs-container" class="logs-table-wrap">
+            <div class="empty-state">Лог мэдээлэл харахын тулд Админ эрхээр нэвтэрнэ үү.</div>
+          </div>
+        </div>
       </div>
-    </section>
 
-    <section class="card laws-panel">
-      <div style="display:flex; justify-content:space-between; align-items:center;">
-        <h3 style="margin:0; font-size:1rem;">📚 Системд индекслэгдсэн хүчин төгөлдөр хуулиуд</h3>
-        <span id="laws-count-badge" style="font-size:0.82rem; color:var(--text-muted); font-weight:600;"></span>
-      </div>
-      <div class="laws-list" id="laws-list"></div>
+      <section class="card laws-panel">
+        <div class="laws-header">
+          <div>
+            <h3 style="margin:0; font-size:1.05rem;">📚 Системд индекслэгдсэн хүчин төгөлдөр хуулиуд</h3>
+          </div>
+          <span id="laws-count-badge" style="font-size:0.82rem; color:var(--text-muted); font-weight:600;"></span>
+        </div>
+
+        <div class="laws-filter-bar">
+          <input type="text" id="law-search-input" class="text-input" placeholder="Хуулийн нэр, Law ID-аар хайх..." />
+          <select id="law-sector-select" class="select-input">
+            <option value="">Бүх салбар</option>
+            <option value="Байгаль орчин">Байгаль орчин</option>
+            <option value="Зөвшөөрөл ба бизнес">Зөвшөөрөл ба бизнес</option>
+            <option value="Татвар ба санхүү">Татвар ба санхүү</option>
+            <option value="Төрийн алба ба эрх зүй">Төрийн алба ба эрх зүй</option>
+            <option value="Хөдөлмөр ба нийгмийн хамгаалалт">Хөдөлмөр ба нийгмийн хамгаалалт</option>
+            <option value="Эрүүл мэнд ба боловсрол">Эрүүл мэнд ба боловсрол</option>
+            <option value="Дэд бүтэц ба уул уурхай">Дэд бүтэц ба уул уурхай</option>
+            <option value="Гадаад харилцаа ба гэрээ">Гадаад харилцаа ба гэрээ</option>
+            <option value="Бусад">Бусад</option>
+          </select>
+          <select id="law-status-select" class="select-input">
+            <option value="">Бүх төлөв</option>
+            <option value="active">Хүчин төгөлдөр (active)</option>
+            <option value="repealed">Хүчингүй болсон (repealed)</option>
+            <option value="draft">Төсөл (draft)</option>
+          </select>
+          <button type="button" class="btn btn-secondary" id="law-filter-btn">🔎 Шүүх</button>
+        </div>
+
+        <div class="laws-list" id="laws-list"></div>
+      </section>
     </section>
   </main>
 
+  <!-- LOGIN MODAL -->
+  <div class="modal-backdrop" id="login-modal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="login-modal-title">🔐 Системд нэвтрэх</h3>
+        <button type="button" class="modal-close" id="close-login-modal" aria-label="Хаах">&times;</button>
+      </div>
+      <form id="login-form">
+        <div class="form-group">
+          <label class="field-label" for="login-username"><span>Хэрэглэгчийн нэр</span></label>
+          <input type="text" id="login-username" class="text-input" autocomplete="username" required placeholder="analyst / admin" />
+        </div>
+        <div class="form-group">
+          <label class="field-label" for="login-password"><span>Нууц үг</span></label>
+          <input type="password" id="login-password" class="text-input" autocomplete="current-password" required placeholder="••••••••" />
+        </div>
+        <div id="login-error-box" class="login-error-box" style="display:none;"></div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="login-submit-btn">Нэвтрэх</button>
+          <button type="button" class="btn btn-dan" id="dan-sso-btn">🇲🇳 ДАН SSO (Төрийн нэгдсэн танилт)</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
-  <script>
-    const TYPE_LABELS = {
-      EXACT_DUPLICATE: "Шууд давхардал (EXACT_DUPLICATE)",
-      NORM_CONTRADICTION: "Хэм хэмжээний зөрчил (NORM_CONTRADICTION)",
-      TERM_CONFLICT: "Нэр томьёоны зөрүү (TERM_CONFLICT)",
-      MANDATE_OVERLAP: "Чиг үүргийн давхцал (MANDATE_OVERLAP)",
-      NO_OVERLAP: "Давхардалгүй (NO_OVERLAP)"
-    };
-
-    const MN_SUFFIXES = [
-      "уудыг", "үүдийг", "уудын", "үүдийн", "уудад", "үүдэд",
-      "гийн", "ийн", "ын", "ны", "ний", "ийг", "ыг", "тай", "тэй", "той",
-      "аар", "ээр", "оор", "өөр", "аас", "ээс", "оос", "өөс", "нд", "т", "д", "г", "н", "с"
-    ];
-
-    function stemMnWord(word) {
-      const clean = word.toLowerCase().replace(/[^а-яөүёa-z0-9]/g, "");
-      if (clean.length <= 4) return clean;
-      for (const suf of MN_SUFFIXES) {
-        if (clean.endsWith(suf) && clean.length - suf.length >= 3) {
-          return clean.slice(0, clean.length - suf.length);
-        }
-      }
-      return clean;
-    }
-
-    function escapeHtml(str) {
-      return String(str || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-    }
-
-    function renderSideBySideDiff(draftText, activeText) {
-      const draftTokens = String(draftText || "").split(/(\s+)/);
-      const activeTokens = String(activeText || "").split(/(\s+)/);
-      const draftStems = new Set(draftTokens.map(stemMnWord).filter((s) => s.length >= 2));
-      const activeStems = new Set(activeTokens.map(stemMnWord).filter((s) => s.length >= 2));
-
-      const leftHtml = draftTokens
-        .map((tok) => {
-          if (/^\s+$/.test(tok)) return tok;
-          const st = stemMnWord(tok);
-          if (st.length >= 2 && activeStems.has(st)) {
-            return `<span class="tok-shared">${escapeHtml(tok)}</span>`;
-          }
-          if (st.length >= 2) {
-            return `<span class="tok-draft-only">${escapeHtml(tok)}</span>`;
-          }
-          return escapeHtml(tok);
-        })
-        .join("");
-
-      const rightHtml = activeTokens
-        .map((tok) => {
-          if (/^\s+$/.test(tok)) return tok;
-          const st = stemMnWord(tok);
-          if (st.length >= 2 && draftStems.has(st)) {
-            return `<span class="tok-shared">${escapeHtml(tok)}</span>`;
-          }
-          if (st.length >= 2) {
-            return `<span class="tok-active-only">${escapeHtml(tok)}</span>`;
-          }
-          return escapeHtml(tok);
-        })
-        .join("");
-
-      return { leftHtml, rightHtml };
-    }
-
-    let selectedFile = null;
-    let currentReport = null;
-    let activeFilter = "ALL";
-
-    const dropzone = document.getElementById("dropzone");
-    const fileInput = document.getElementById("file-input");
-    const selectedFileBox = document.getElementById("selected-file");
-    const selectedFileName = document.getElementById("selected-file-name");
-    const selectedFileSize = document.getElementById("selected-file-size");
-    const thresholdSlider = document.getElementById("threshold-slider");
-    const thresholdVal = document.getElementById("threshold-val");
-    const useLlmToggle = document.getElementById("use-llm-toggle");
-    const runAuditBtn = document.getElementById("run-audit-btn");
-    const demoBtn = document.getElementById("demo-btn");
-    const downloadJsonBtn = document.getElementById("download-json-btn");
-    const auditSpinner = document.getElementById("audit-spinner");
-    const auditBtnLabel = document.getElementById("audit-btn-label");
-
-    function showToast(msg) {
-      const t = document.getElementById("toast");
-      t.textContent = msg;
-      t.style.display = "block";
-      clearTimeout(window.__toastTimer);
-      window.__toastTimer = setTimeout(() => { t.style.display = "none"; }, 2600);
-    }
-
-    function handleFileSelection(file) {
-      if (!file) return;
-      selectedFile = file;
-      selectedFileName.textContent = `📄 ${file.name}`;
-      selectedFileSize.textContent = `${(file.size / 1024).toFixed(1)} KB`;
-      selectedFileBox.style.display = "flex";
-      runAuditBtn.disabled = false;
-    }
-
-    dropzone.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", (e) => handleFileSelection(e.target.files[0]));
-    dropzone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      dropzone.classList.add("dragover");
-    });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-    dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      dropzone.classList.remove("dragover");
-      if (e.dataTransfer.files.length > 0) handleFileSelection(e.dataTransfer.files[0]);
-    });
-
-    thresholdSlider.addEventListener("input", () => {
-      thresholdVal.textContent = Number(thresholdSlider.value).toFixed(2);
-    });
-
-    document.getElementById("filter-pills").addEventListener("click", (e) => {
-      const btn = e.target.closest(".filter-btn");
-      if (!btn) return;
-      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      activeFilter = btn.dataset.filter;
-      renderFindings();
-    });
-
-    function renderReport(report) {
-      currentReport = report;
-      downloadJsonBtn.disabled = false;
-      const s = report.summary || {};
-      document.getElementById("kpi-provs").textContent = s.total_draft_provisions ?? 0;
-      document.getElementById("kpi-total").textContent = s.total_findings ?? 0;
-      document.getElementById("kpi-high").textContent = s.high_severity ?? 0;
-      document.getElementById("kpi-dup").textContent = s.exact_duplicate ?? 0;
-      document.getElementById("kpi-contra").textContent = s.norm_contradiction ?? 0;
-      document.getElementById("kpi-other").textContent = (s.mandate_overlap ?? 0) + (s.term_conflict ?? 0);
-      document.getElementById("draft-title-label").textContent = report.draft_title ? `Төсөл: ${report.draft_title}` : "";
-      renderFindings();
-    }
-
-    function renderFindings() {
-      const container = document.getElementById("results-container");
-      if (!currentReport || !currentReport.findings) {
-        return;
-      }
-      const filtered = currentReport.findings.filter((f) => {
-        if (activeFilter === "ALL") return true;
-        if (activeFilter === "HIGH") return f.severity === "HIGH";
-        return f.overlap_type === activeFilter;
-      });
-
-      if (filtered.length === 0) {
-        container.innerHTML = `<div class="empty-state">Сонгосон шүүлтүүрээр илэрц олдсонгүй.</div>`;
-        return;
-      }
-
-      container.innerHTML = filtered
-        .map((f, idx) => {
-          const { leftHtml, rightHtml } = renderSideBySideDiff(f.draft_raw_text, f.matched_raw_text);
-          const simPct = Math.round((f.cosine_similarity || 0) * 100);
-          const typeLabel = TYPE_LABELS[f.overlap_type] || f.overlap_type;
-          const revision = f.suggested_draft_revision || "";
-          return `
-            <article class="finding-card sev-${escapeHtml(f.severity)}">
-              <div class="finding-head">
-                <div class="badge-group">
-                  <span class="badge badge-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
-                  <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
-                  <span style="font-size:0.84rem; font-weight:700;">Төслийн заалт ${escapeHtml(f.draft_provision_code)}</span>
-                </div>
-                <div class="sim-meter">
-                  <span>Cosine: ${simPct}%</span>
-                  <div class="sim-bar"><span style="width:${Math.min(100, Math.max(5, simPct))}%"></span></div>
-                  <span>Шинжээч: ${escapeHtml(f.auditor_model || "AI")}</span>
-                </div>
-              </div>
-              <div class="diff-grid">
-                <div class="diff-pane">
-                  <div class="diff-pane-title">
-                    <span>📝 Шинэ хуулийн төсөл (${escapeHtml(f.draft_provision_code)})</span>
-                    <span>${escapeHtml(f.draft_article_title || "")}</span>
-                  </div>
-                  <div class="diff-text">${leftHtml}</div>
-                </div>
-                <div class="diff-pane">
-                  <div class="diff-pane-title">
-                    <span>📜 Хүчин төгөлдөр хууль (${escapeHtml(f.matched_provision_code)})</span>
-                    <span>${escapeHtml(f.matched_act_title || "")}</span>
-                  </div>
-                  <div class="diff-text">${rightHtml}</div>
-                </div>
-              </div>
-              <div class="finding-body">
-                <div class="reasoning-box">
-                  <strong>Зөрчигдөж буй заалт:</strong> ${escapeHtml(f.violated_law_article)}<br />
-                  <strong>Хууль зүйн дүгнэлт (ХТтХ 29–30-р зүйл):</strong> ${escapeHtml(f.legal_reasoning)}
-                </div>
-                <div class="revision-box">
-                  <div>
-                    <div style="font-size:0.74rem; text-transform:uppercase; font-weight:700; color:#047857; margin-bottom:2px;">
-                      Санал болгох шууд ишлэлийн томьёолол
-                    </div>
-                    <div class="revision-text" id="rev-text-${idx}">${escapeHtml(revision)}</div>
-                  </div>
-                  <button class="copy-btn" data-copy-idx="${idx}">📋 Хуулах</button>
-                </div>
-              </div>
-            </article>
-          `;
-        })
-        .join("");
-
-      container.querySelectorAll(".copy-btn").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const textEl = document.getElementById(`rev-text-${btn.dataset.copyIdx}`);
-          const txt = textEl ? textEl.textContent : "";
-          try {
-            await navigator.clipboard.writeText(txt);
-            btn.textContent = "✅ Хуулагдлаа";
-            showToast("Шинэчилсэн найруулга амжилттай хуулагдлаа");
-            setTimeout(() => { btn.textContent = "📋 Хуулах"; }, 1800);
-          } catch {
-            showToast("Хуулахад алдаа гарлаа");
-          }
-        });
-      });
-    }
-
-    runAuditBtn.addEventListener("click", async () => {
-      if (!selectedFile) return;
-      runAuditBtn.disabled = true;
-      auditSpinner.style.display = "inline-block";
-      auditBtnLabel.textContent = "Шалгаж байна...";
-
-      try {
-        const form = new FormData();
-        form.append("file", selectedFile);
-        form.append("threshold", thresholdSlider.value);
-        form.append("use_llm", useLlmToggle.checked ? "true" : "false");
-        form.append("top_k", "2");
-
-        const resp = await fetch("/api/v1/drafts/audit/docx", { method: "POST", body: form });
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-          throw new Error(err.detail || "Шалгалтын алдаа");
-        }
-        const data = await resp.json();
-        renderReport(data);
-        showToast(`Шалгалт дууслаа: ${data.summary.total_findings} илэрц`);
-      } catch (err) {
-        showToast(`Алдаа: ${err.message}`);
-      } finally {
-        runAuditBtn.disabled = false;
-        auditSpinner.style.display = "none";
-        auditBtnLabel.textContent = "🔍 Төсөл шалгах (Audit)";
-      }
-    });
-
-    demoBtn.addEventListener("click", async () => {
-      const resp = await fetch("/api/v1/demo");
-      const data = await resp.json();
-      renderReport(data);
-      showToast("Демо тайлан ачааллаа");
-    });
-
-    downloadJsonBtn.addEventListener("click", () => {
-      if (!currentReport) return;
-      const blob = new Blob([JSON.stringify(currentReport, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "audit_report.json";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast("audit_report.json татагдлаа");
-    });
-
-    async function loadSystemStatus() {
-      try {
-        const [hRes, lRes] = await Promise.all([fetch("/health"), fetch("/api/v1/laws")]);
-        const h = await hRes.json();
-        const l = await lRes.json();
-        document.getElementById("status-pill").innerHTML =
-          `<span class="dot"></span> ${h.backend} • ${h.embedding_model}`;
-        document.getElementById("corpus-pill").textContent =
-          `Индекс: ${h.active_acts} хууль / ${h.active_provisions} заалт / ${h.active_definitions} нэр томьёо`;
-
-        const activeLaws = (l.acts || []).filter((a) => !a.is_draft);
-        document.getElementById("laws-count-badge").textContent = `${activeLaws.length} хүчин төгөлдөр хууль`;
-        document.getElementById("laws-list").innerHTML = activeLaws.length
-          ? activeLaws
-              .map(
-                (a) => `
-                <div class="law-item">
-                  <strong>${escapeHtml(a.title)}</strong><br />
-                  <span style="color:var(--text-muted); font-size:0.78rem;">
-                    ID: ${escapeHtml(a.law_id || "DOCX")} • ${a.provision_count} заалт • ${a.definition_count} нэр томьёо
-                  </span>
-                </div>`
-              )
-              .join("")
-          : `<div style="color:var(--text-muted); font-size:0.85rem;">Одоогоор хүчин төгөлдөр хууль индекслэгдээгүй байна.</div>`;
-      } catch (e) {
-        document.getElementById("status-pill").textContent = "Сервертэй холбогдож чадсангүй";
-      }
-    }
-
-    loadSystemStatus();
-  </script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

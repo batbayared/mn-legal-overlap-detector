@@ -431,3 +431,122 @@ def test_create_legal_store_uses_postgres_backend():
     store = create_legal_store(dsn)
     assert isinstance(store, ProdPostgresLegalStore)
     assert store.backend_name == "postgresql_pgvector"
+
+
+def test_sprint3_fastapi_auth_exports_review_history_and_cors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    from main import _get_allowed_origins
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'sprint3_api.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "true")
+    monkeypatch.setenv("DEV_SEED_PASSWORD", "test-pass-123")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-key-at-least-32-bytes")
+    init_runtime()
+
+    assert "*" not in _get_allowed_origins()
+    client = TestClient(app)
+
+    # Unauthenticated mutation rejected with 401 when AUTH_REQUIRED=true
+    r_unauth = client.post(
+        "/api/v1/drafts/audit/text",
+        json={"raw_text": "1 дүгээр зүйл. Зорилт\n1.1. Энэ хуулийн зорилт нь туршилт.", "use_llm": False},
+    )
+    assert r_unauth.status_code == 401
+
+    # Login as reader vs admin
+    r_reader = client.post("/api/v1/auth/login", json={"username": "reader", "password": "test-pass-123"})
+    assert r_reader.status_code == 200
+    reader_token = r_reader.json()["access_token"]
+
+    r_admin = client.post("/api/v1/auth/login", json={"username": "admin", "password": "test-pass-123"})
+    assert r_admin.status_code == 200
+    admin_token = r_admin.json()["access_token"]
+
+    # Reader cannot access admin audit logs (403)
+    r_forbidden = client.get("/api/v1/admin/audit-logs", headers={"Authorization": f"Bearer {reader_token}"})
+    assert r_forbidden.status_code == 403
+
+    # Admin ingests active law, audits draft v1 & v2, reviews finding, exports MNS 5140 & Redline
+    admin_hdr = {"Authorization": f"Bearer {admin_token}"}
+    active_docx = _make_docx_bytes(
+        [
+            "БАЙГАЛЬ ОРЧНЫ ЖИШИГ ХУУЛЬ",
+            "1 дүгээр зүйл. Үнэлгээ",
+            "1.1. Аж ахуйн нэгж байгаль орчны ерөнхий үнэлгээ заавал хийлгэнэ.",
+        ]
+    )
+    assert (
+        client.post(
+            "/api/v1/laws/ingest/docx",
+            headers=admin_hdr,
+            files={"file": ("active.docx", active_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        ).status_code
+        == 200
+    )
+
+    draft_v1 = _make_docx_bytes(
+        [
+            "ТӨСӨЛ ХУУЛЬ",
+            "1 дүгээр зүйл. Үнэлгээ",
+            "1.1. Аж ахуйн нэгж байгаль орчны ерөнхий үнэлгээ заавал хийлгэнэ.",
+        ]
+    )
+    r_v1 = client.post(
+        "/api/v1/drafts/audit/docx",
+        headers=admin_hdr,
+        files={"file": ("v1.docx", draft_v1, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        data={"threshold": "0.40", "use_llm": "false"},
+    )
+    assert r_v1.status_code == 200
+    rep1 = r_v1.json()
+    assert rep1["summary"]["total_findings"] >= 1
+    assert "disclaimer" in rep1
+
+    fid = rep1["findings"][0]["id"]
+    r_rev = client.patch(
+        f"/api/v1/findings/{fid}/review",
+        headers=admin_hdr,
+        json={"review_status": "confirmed", "review_note": "Шинжээч баталгаажуулав"},
+    )
+    assert r_rev.status_code == 200
+    assert r_rev.json()["finding"]["review_status"] == "confirmed"
+
+    r_docx = client.post("/api/v1/exports/mns5140/docx", json=rep1)
+    assert r_docx.status_code == 200
+    assert r_docx.content[:2] == b"PK"
+
+    r_pdf = client.post("/api/v1/exports/mns5140/pdf", json=rep1)
+    assert r_pdf.status_code == 200
+    assert r_pdf.content.startswith(b"%PDF-")
+
+    r_red = client.post(
+        "/api/v1/exports/redline/docx",
+        files={"file": ("v1.docx", draft_v1, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        data={"findings_json": json.dumps(rep1["findings"])},
+    )
+    assert r_red.status_code == 200
+    assert r_red.content[:2] == b"PK"
+
+    r_v2 = client.post(
+        "/api/v1/drafts/audit/text",
+        headers=admin_hdr,
+        json={
+            "title": "ТӨСӨЛ ХУУЛЬ v2",
+            "raw_text": "1 дүгээр зүйл. Зорилт\n1.1. Энэ хуулийн зорилт нь сайн дурын бүртгэл хийнэ.",
+            "threshold": 0.40,
+            "use_llm": False,
+        },
+    )
+    assert r_v2.status_code == 200
+    rep2 = r_v2.json()
+
+    r_cmp = client.get(f"/api/v1/audits/compare?v1_id={rep1['audit_id']}&v2_id={rep2['audit_id']}")
+    assert r_cmp.status_code == 200
+    assert r_cmp.json()["resolved_count"] >= 1
+
+    r_logs = client.get("/api/v1/admin/audit-logs", headers=admin_hdr)
+    assert r_logs.status_code == 200
+    assert r_logs.json()["count"] >= 3
