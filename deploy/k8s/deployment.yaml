@@ -1,0 +1,220 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mn-legal
+  labels:
+    app.kubernetes.io/part-of: mn-legal-overlap-detector
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mn-legal-config
+  namespace: mn-legal
+data:
+  AI_MODE: cloud
+  AUTH_REQUIRED: "true"
+  EMBEDDING_PROVIDER: auto
+  EMBEDDING_MODEL: baai/bge-m3
+  LLM_MODEL: qwen/qwen-2.5-72b-instruct
+  ONPREM_LLM_BASE_URL: http://ollama.mn-legal.svc.cluster.local:11434/v1
+  ONPREM_LLM_MODEL: qwen2.5:32b-instruct
+  ALLOWED_ORIGINS: https://legal-audit.REPLACE_WITH_DOMAIN.mn
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mn-legal-secrets
+  namespace: mn-legal
+type: Opaque
+stringData:
+  DATABASE_URL: postgresql://mn_legal:REPLACE_WITH_DB_PASSWORD@postgres.mn-legal.svc.cluster.local:5432/mn_legal_db
+  REDIS_URL: redis://redis.mn-legal.svc.cluster.local:6379/0
+  CELERY_BROKER_URL: redis://redis.mn-legal.svc.cluster.local:6379/0
+  CELERY_RESULT_BACKEND: redis://redis.mn-legal.svc.cluster.local:6379/1
+  OPENROUTER_API_KEY: REPLACE_WITH_OPENROUTER_API_KEY
+  JWT_SECRET_KEY: REPLACE_WITH_RANDOM_HEX_SECRET
+  DAN_CLIENT_ID: REPLACE_WITH_DAN_CLIENT_ID
+  DAN_CLIENT_SECRET: REPLACE_WITH_DAN_CLIENT_SECRET
+  SENTRY_DSN: REPLACE_WITH_SENTRY_DSN
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mn-legal-api
+  namespace: mn-legal
+  labels:
+    app: mn-legal-api
+    version: v2.0.0
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mn-legal-api
+  template:
+    metadata:
+      labels:
+        app: mn-legal-api
+        version: v2.0.0
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: api
+          image: REPLACE_WITH_REGISTRY/mn-legal-api:v2.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: mn-legal-config
+            - secretRef:
+                name: mn-legal-secrets
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mn-legal-worker
+  namespace: mn-legal
+  labels:
+    app: mn-legal-worker
+    version: v2.0.0
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mn-legal-worker
+  template:
+    metadata:
+      labels:
+        app: mn-legal-worker
+        version: v2.0.0
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: worker
+          image: REPLACE_WITH_REGISTRY/mn-legal-worker:v2.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: mn-legal-config
+            - secretRef:
+                name: mn-legal-secrets
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "from workers.celery_app import is_redis_available; raise SystemExit(0 if is_redis_available() else 1)"
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mn-legal-api
+  namespace: mn-legal
+  labels:
+    app: mn-legal-api
+spec:
+  type: ClusterIP
+  selector:
+    app: mn-legal-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mn-legal-api-hpa
+  namespace: mn-legal
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mn-legal-api
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mn-legal-ingress
+  namespace: mn-legal
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 15m
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - legal-audit.REPLACE_WITH_DOMAIN.mn
+      secretName: mn-legal-tls
+  rules:
+    - host: legal-audit.REPLACE_WITH_DOMAIN.mn
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mn-legal-api
+                port:
+                  number: 80

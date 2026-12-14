@@ -1,0 +1,99 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: mn-legal-overlap-api
+  labels:
+    app: mn-legal-overlap-api
+    version: v2.0.0
+  annotations:
+    run.googleapis.com/ingress: all
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "10"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/vpc-access-connector: projects/REPLACE_WITH_GCP_PROJECT_ID/locations/asia-east1/connectors/REPLACE_WITH_VPC_CONNECTOR
+        run.googleapis.com/vpc-access-egress: private-ranges-only
+    spec:
+      serviceAccountName: mn-legal-api-sa@REPLACE_WITH_GCP_PROJECT_ID.iam.gserviceaccount.com
+      containerConcurrency: 40
+      timeoutSeconds: 300
+      containers:
+        - name: api
+          image: asia-east1-docker.pkg.dev/REPLACE_WITH_GCP_PROJECT_ID/mn-legal/mn-legal-api:v2.0.0
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2Gi
+            requests:
+              cpu: "1"
+              memory: 1Gi
+          env:
+            - name: AI_MODE
+              value: cloud
+            - name: AUTH_REQUIRED
+              value: "true"
+            - name: EMBEDDING_PROVIDER
+              value: openrouter
+            - name: EMBEDDING_MODEL
+              value: baai/bge-m3
+            - name: LLM_MODEL
+              value: qwen/qwen-2.5-72b-instruct
+            - name: ALLOWED_ORIGINS
+              value: https://legal-audit.REPLACE_WITH_DOMAIN.mn
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-database-url
+                  key: latest
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-redis-url
+                  key: latest
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-openrouter-api-key
+                  key: latest
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-jwt-secret
+                  key: latest
+            - name: DAN_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-dan-client-id
+                  key: latest
+            - name: DAN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-dan-client-secret
+                  key: latest
+            - name: SENTRY_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: mn-legal-sentry-dsn
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3

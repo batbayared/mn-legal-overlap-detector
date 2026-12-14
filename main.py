@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -26,6 +27,7 @@ from slowapi.util import get_remote_address
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
 from ai.kg_analyzer import KnowledgeGraphAnalyzer
 from ai.reranker import CandidateReranker
+from ai.runtime_provider import AIRuntimeConfig, resolve_ai_runtime
 from ai.zzs_generator import ZZSCompanionGenerator
 from corpus.extended_parser import ExtendedMongolianLegalParser
 from corpus.sector_classifier import classify_legal_sector
@@ -40,6 +42,7 @@ from legalinfo_cleaner import (
 )
 from llm_overlap_auditor import LegislativeOverlapAuditor
 from mn_legal_overlap_mvp import AdaptiveEmbeddingProvider, create_legal_store
+from monitoring.telemetry import TelemetryManager
 from security.audit_log import AuditLogger
 from security.auth import (
     AuthManager,
@@ -125,6 +128,8 @@ class AppState:
     auth_manager: AuthManager
     dan_adapter: DANSSOAdapter
     audit_logger: AuditLogger
+    runtime_config: AIRuntimeConfig
+    telemetry: TelemetryManager
     audit_history: list[dict[str, Any]]
     findings_by_id: dict[str, dict[str, Any]]
 
@@ -134,11 +139,16 @@ state = AppState()
 
 def init_runtime() -> None:
     load_dotenv(BASE_DIR / ".env", override=False)
+    state.runtime_config = resolve_ai_runtime()
     state.store = create_legal_store(os.getenv("DATABASE_URL"))
     state.job_store = state.store if hasattr(state.store, "create_job") else InMemoryJobStore()
     state.parser = ExtendedMongolianLegalParser()
-    state.embedder = AdaptiveEmbeddingProvider()
-    state.auditor = LegislativeOverlapAuditor()
+    emb_provider = os.getenv("EMBEDDING_PROVIDER") or state.runtime_config.embedding_provider
+    state.embedder = AdaptiveEmbeddingProvider(
+        provider=emb_provider,
+        model=state.runtime_config.embedding_model,
+    )
+    state.auditor = LegislativeOverlapAuditor(ai_mode=state.runtime_config.ai_mode)
     state.reranker = CandidateReranker()
     state.gap_detector = LegalGapDetector()
     state.kg_analyzer = KnowledgeGraphAnalyzer()
@@ -155,6 +165,8 @@ def init_runtime() -> None:
     state.auth_manager.seed_dev_users()
     state.dan_adapter = DANSSOAdapter()
     state.audit_logger = AuditLogger(store=state.store)
+    state.telemetry = TelemetryManager()
+    state.telemetry.init_sentry(os.getenv("SENTRY_DSN"))
     state.audit_history = []
     state.findings_by_id = {}
 
@@ -181,6 +193,20 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.middleware("http")
+async def telemetry_middleware(request: Request, call_next: Any) -> Response:
+    start = time.perf_counter()
+    status_code = 500
+    try:
+        response: Response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        if hasattr(state, "telemetry"):
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            state.telemetry.record_request(request.url.path, status_code, elapsed_ms)
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -451,6 +477,8 @@ async def health() -> dict[str, Any]:
         "status": "ok",
         "version": "2.0.0",
         "backend": state.store.backend_name,
+        "ai_mode": state.runtime_config.ai_mode,
+        "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
         "embedding_mode": state.embedder.active_mode,
         "embedding_model": state.embedder.active_model,
         "llm_model": state.auditor.model,
@@ -974,6 +1002,21 @@ async def get_admin_audit_logs(
     _ensure_ready()
     logs = await asyncio.to_thread(state.audit_logger.list_logs, limit)
     return {"logs": logs, "count": len(logs)}
+
+
+@app.get("/api/v1/admin/metrics")
+async def get_admin_metrics(
+    _user: AuthUser = Depends(rbac_guard("admin")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    snap = state.telemetry.snapshot()
+    db_usage = None
+    if hasattr(state.store, "get_usage_summary"):
+        try:
+            db_usage = await asyncio.to_thread(state.store.get_usage_summary)
+        except Exception:
+            db_usage = None
+    return {"telemetry": snap, "store_usage": db_usage}
 
 
 @app.get("/api/v1/demo")

@@ -297,11 +297,25 @@ class LegislativeOverlapAuditor:
         base_url: Optional[str] = None,
         model: Optional[str] = None,
         fallback_model: Optional[str] = None,
+        ai_mode: Optional[str] = None,
     ) -> None:
-        self.api_key = api_key if api_key is not None else (os.getenv("OPENROUTER_API_KEY") or "").strip()
-        self.base_url = (base_url or os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
-        self.model: str = model or os.getenv("LLM_MODEL") or "qwen/qwen-2.5-72b-instruct"
-        self.fallback_model: str = fallback_model or os.getenv("LLM_FALLBACK_MODEL") or "openai/gpt-4o-mini"
+        from ai.runtime_provider import assert_zero_egress_url, resolve_ai_runtime
+
+        runtime = resolve_ai_runtime(
+            ai_mode=ai_mode,
+            llm_base_url=base_url,
+            llm_model=model,
+        )
+        self.ai_mode = runtime.ai_mode
+        self.zero_egress_enforced = runtime.zero_egress_enforced
+        self.base_url = (base_url or runtime.llm_base_url).rstrip("/")
+        assert_zero_egress_url(self.base_url, self.ai_mode)
+        self.model: str = model or runtime.llm_model
+        self.fallback_model: str = fallback_model or runtime.fallback_model
+        if self.ai_mode == "onprem":
+            self.api_key = (api_key or os.getenv("ONPREM_LLM_API_KEY") or "onprem-local-key").strip()
+        else:
+            self.api_key = api_key if api_key is not None else (os.getenv("OPENROUTER_API_KEY") or "").strip()
         self._client: Optional[AsyncOpenAI] = (
             AsyncOpenAI(api_key=self.api_key, base_url=self.base_url) if self.api_key else None
         )

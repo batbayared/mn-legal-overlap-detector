@@ -550,3 +550,26 @@ def test_sprint3_fastapi_auth_exports_review_history_and_cors(tmp_path: Path, mo
     r_logs = client.get("/api/v1/admin/audit-logs", headers=admin_hdr)
     assert r_logs.status_code == 200
     assert r_logs.json()["count"] >= 3
+
+    r_metrics = client.get("/api/v1/admin/metrics", headers=admin_hdr)
+    assert r_metrics.status_code == 200
+    assert r_metrics.json()["telemetry"]["total_requests"] >= 5
+
+
+def test_sprint4_onprem_mode_blocks_openrouter_in_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from ai.runtime_provider import ZeroEgressViolationError
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'onprem.db'}")
+    monkeypatch.setenv("AI_MODE", "onprem")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("ONPREM_LLM_BASE_URL", "http://vllm:8000/v1")
+    init_runtime()
+    client = TestClient(app)
+    r_h = client.get("/health")
+    assert r_h.status_code == 200
+    assert r_h.json()["ai_mode"] == "onprem"
+    assert r_h.json()["zero_egress_enforced"] is True
+
+    monkeypatch.setenv("ONPREM_LLM_BASE_URL", "https://openrouter.ai/api/v1")
+    with pytest.raises(ZeroEgressViolationError):
+        init_runtime()
