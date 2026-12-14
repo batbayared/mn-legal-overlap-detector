@@ -5,6 +5,9 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com/)
 [![pgvector](https://img.shields.io/badge/PostgreSQL-pgvector%20HNSW-336791.svg)](https://github.com/pgvector/pgvector)
 [![OpenRouter](https://img.shields.io/badge/OpenRouter-baai%2Fbge--m3%20%7C%20qwen--2.5--72b-6366f1.svg)](https://openrouter.ai/)
+[![Vercel Live](https://img.shields.io/badge/Vercel-Live%20Production-000000.svg?logo=vercel)](https://mn-legal-overlap-detector.vercel.app)
+
+> 🌐 **Шууд турших (Live Production URL):** https://mn-legal-overlap-detector.vercel.app
 
 ---
 

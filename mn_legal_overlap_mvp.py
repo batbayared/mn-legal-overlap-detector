@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -1399,6 +1400,23 @@ class PostgresLegalStore:
         return candidates
 
 
+def _resolve_sqlite_target(raw_path: str) -> Path:
+    """Resolve SQLite DB path cleanly and copy bundled seed DB to /tmp on read-only serverless runtimes."""
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = Path(__file__).resolve().parent / candidate
+
+    is_vercel = os.getenv("VERCEL") == "1"
+    parent_writable = candidate.parent.exists() and os.access(candidate.parent, os.W_OK)
+    if is_vercel or not parent_writable:
+        tmp_db = Path(os.getenv("VERCEL_SQLITE_PATH", "/tmp/mn_legal.db"))
+        if not tmp_db.exists() and candidate.exists():
+            tmp_db.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(candidate, tmp_db)
+        return tmp_db
+    return candidate
+
+
 def create_legal_store(database_url: Optional[str] = None) -> SQLiteLegalStore | PostgresLegalStore:
     """Connect to PostgreSQL/pgvector when configured and reachable; otherwise use SQLite/NumPy store."""
     url = (database_url or os.getenv("DATABASE_URL", "sqlite:///data/mn_legal.db")).strip()
@@ -1408,12 +1426,12 @@ def create_legal_store(database_url: Optional[str] = None) -> SQLiteLegalStore |
             pg.init_schema()
             return pg
         except Exception:
-            fallback_path = os.getenv("SQLITE_FALLBACK_PATH", "data/mn_legal.db")
+            fallback_path = _resolve_sqlite_target(os.getenv("SQLITE_FALLBACK_PATH", "data/mn_legal.db"))
             store = SQLiteLegalStore(fallback_path)
             store.init_schema()
             return store
 
-    sqlite_path = url.replace("sqlite:///", "") if url.startswith("sqlite:///") else url
-    store = SQLiteLegalStore(sqlite_path)
+    sqlite_raw = url.replace("sqlite:///", "") if url.startswith("sqlite:///") else url
+    store = SQLiteLegalStore(_resolve_sqlite_target(sqlite_raw))
     store.init_schema()
     return store
