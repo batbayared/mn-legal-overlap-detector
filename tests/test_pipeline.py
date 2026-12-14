@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from legalinfo_cleaner import clean_docx_bytes, clean_legalinfo_html, clean_raw_legal_text
-from llm_overlap_auditor import LegalAuditResult, LegislativeOverlapAuditor, heuristic_audit
+from llm_overlap_auditor import LegalAuditResult, LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result
 from main import app, init_runtime
 from mn_legal_overlap_mvp import (
     EMBEDDING_DIM,
@@ -309,3 +309,113 @@ def test_fastapi_end_to_end_with_mock_env(tmp_path: Path, monkeypatch: pytest.Mo
     types = {f["overlap_type"] for f in body["findings"]}
     assert "TERM_CONFLICT" in types
     assert "EXACT_DUPLICATE" in types
+
+
+def test_crossref_preservation_and_quoted_amendment_stripping():
+    html = """
+    <div class="maincontenter">
+      <p>3 дугаар зүйл. Хуулийн нэр томьёо</p>
+      <p>3.1.7."үнэлгээний шинжээч" гэж энэ хуулийн <a href="#x">3.1.6-д</a> заасан үнэлгээнд шинжилгээ хийх этгээдийг;</p>
+      <p>/Энэ "1.30, 1.31" дэх заалтыг 2023 оны 01 дүгээр сарын 06-ны өдрийн хуулиар нэмсэн./</p>
+      <p>8.1.Энэ хуулийн <a href="#y">7.4.3-т</a> заасны дагуу нарийвчилсан үнэлгээ хийнэ.</p>
+    </div>
+    """
+    cleaned = clean_legalinfo_html(html, source_url="https://legalinfo.mn/mn/detail?lawId=8665")
+    assert "1.30, 1.31" not in cleaned.clean_text
+    assert '3.1.7."үнэлгээний шинжээч" гэж энэ хуулийн 3.1.6-д заасан үнэлгээнд шинжилгээ хийх этгээдийг;' in cleaned.clean_text
+    assert "8.1.Энэ хуулийн 7.4.3-т заасны дагуу нарийвчилсан үнэлгээ хийнэ." in cleaned.clean_text
+
+
+def test_slash_clauses_and_gedegt_definitions():
+    raw = (
+        "3 дугаар зүйл. Нэр томьёо\n"
+        '3.2. Энэ хуульд хэрэглэсэн дараахь нэр томъёог дор дурдсан утгаар ойлгоно: 1/"байгаль орчин" гэдэгт хүний амьдралд шууд нөлөөлөх орчныг; 2/"ашиглалт" гэдэгт байгалийн нөөцийг эдийн засгийн эргэлтэд оруулахыг;\n'
+        "15 дугаар зүйл. Бүрэн эрх\n"
+        "15.1. Яам дараахь эрх хэрэгжүүлнэ: 1/бодлого боловсруулах; 2/хяналт тавих;"
+    )
+    cleaned, _ = clean_raw_legal_text(raw)
+    parsed = MongolianLegalParser().parse(cleaned, "Байгаль орчныг хамгаалах тухай хууль")
+    codes = [p.provision_code for p in parsed.provisions]
+    assert "3.2.1" in codes
+    assert "3.2.2" in codes
+    assert "15.1.1" in codes
+    assert "15.1.2" in codes
+    terms = {d.normalized_term for d in parsed.definitions}
+    assert "байгаль орчин" in terms
+    assert "ашиглалт" in terms
+
+
+def test_draft_title_skips_generic_header_and_guard_prevents_hallucination():
+    docx_bytes = _make_docx_bytes(
+        [
+            "МОНГОЛ УЛСЫН ХУУЛИЙН ТӨСӨЛ",
+            "НОГООН ҮЙЛДВЭРЛЭЛ БА ХӨРӨНГӨ ОРУУЛАЛТЫН ЗӨВШӨӨРЛИЙН ТУХАЙ",
+            "1 дүгээр зүйл. Зорилт",
+            "1.1. Энэ хуулийн зорилт нь ногоон санхүүжилтийг дэмжихэд оршино.",
+        ]
+    )
+    cleaned = clean_docx_bytes(docx_bytes, filename="draft.docx")
+    assert cleaned.title == "НОГООН ҮЙЛДВЭРЛЭЛ БА ХӨРӨНГӨ ОРУУЛАЛТЫН ЗӨВШӨӨРЛИЙН ТУХАЙ хууль"
+
+    cand = CandidateOverlap(
+        draft_provision_id="d1",
+        draft_provision_code="3.2",
+        draft_raw_text="3.2. Энэ хуулийг зөрчсөн албан тушаалтанд Төрийн албаны тухай хуулиар хариуцлага хүлээлгэнэ.",
+        draft_contextual_text="3.2. Энэ хуулийг зөрчсөн албан тушаалтанд хариуцлага хүлээлгэнэ.",
+        draft_article_title="Хариуцлага",
+        matched_act_id="a1",
+        matched_act_title="Байгаль орчныг хамгаалах тухай хууль",
+        matched_provision_id="m1",
+        matched_provision_code="58.1",
+        matched_raw_text="1.Энэ хуулийг зөрчсөн албан тушаалтанд хариуцлага хүлээлгэнэ.",
+        matched_contextual_text="1.Энэ хуулийг зөрчсөн албан тушаалтанд хариуцлага хүлээлгэнэ.",
+        matched_article_title="Хариуцлага",
+        cosine_similarity=0.90,
+        lexical_similarity=0.85,
+        combined_score=0.90,
+    )
+    bad_llm = LegalAuditResult(
+        overlap_type="EXACT_DUPLICATE",
+        severity="HIGH",
+        confidence=0.95,
+        violated_law_article="Хууль тогтоомжийн тухай хууль, 29",
+        legal_reasoning="Давхардал илэрлээ.",
+        suggested_draft_revision="Энэ харилцааг Зөвшөөрөл, мэдэгдлийн тухай хуулийн 5.2 дугаар зүйлээр зохицуулна.",
+    )
+    fixed = sanitize_llm_result(bad_llm, cand)
+    assert "Байгаль орчныг хамгаалах тухай хууль" in fixed.violated_law_article
+    assert "Зөвшөөрөл, мэдэгдлийн тухай хууль" not in fixed.suggested_draft_revision
+    assert "Байгаль орчныг хамгаалах тухай хууль" in fixed.suggested_draft_revision
+
+
+def test_clean_cross_reference_draft_has_zero_false_positives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'clean_ref.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    init_runtime()
+
+    client = TestClient(app)
+    active_docx = _make_docx_bytes(
+        [
+            "ЗӨВШӨӨРӨЛ, МЭДЭГДЛИЙН ТУХАЙ ХУУЛЬ",
+            "5 дугаар зүйл. Зөвшөөрөл олгох журам",
+            "5.1. Эрх бүхий байгууллага зөвшөөрөл хүссэн өргөдлийг ажлын 10 өдрийн дотор шийдвэрлэнэ.",
+        ]
+    )
+    client.post(
+        "/api/v1/laws/ingest/docx",
+        files={"file": ("permits.docx", active_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+    )
+    clean_draft = _make_docx_bytes(
+        [
+            "ШИНЭ ХУУЛИЙН ТӨСӨЛ",
+            "2 дугаар зүйл. Ишлэл",
+            "2.2. Зөвшөөрөл олгох журам болон хугацааг Зөвшөөрөл, мэдэгдлийн тухай хуулиар зохицуулна.",
+        ]
+    )
+    res = client.post(
+        "/api/v1/drafts/audit/docx",
+        files={"file": ("clean.docx", clean_draft, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        data={"threshold": "0.40", "use_llm": "false"},
+    )
+    assert res.status_code == 200
+    assert res.json()["summary"]["total_findings"] == 0

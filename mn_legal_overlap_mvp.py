@@ -332,7 +332,12 @@ ARTICLE_RE = re.compile(
 CLAUSE_RE = re.compile(r"^(\d+\.\d+\.\d+(?:\.\d+)?)\.\s*(.+)$")
 PARAGRAPH_RE = re.compile(r"^(\d+\.\d+)\.\s*(.+)$")
 SINGLE_NUM_RE = re.compile(r"^(\d+)\.\s*([А-ЯӨҮЁA-Z\"“«(].+)$")
-DEFINITION_RE = re.compile(r"[\"“«]([^\"”»]{2,120})[\"”»]\s+гэж\s+(.+)", re.IGNORECASE)
+SLASH_CLAUSE_RE = re.compile(r"^(\d{1,2})/\s*(.+)$")
+DEFINITION_RE = re.compile(r"[\"“«]([^\"”»]{2,120})[\"”»]\s+(?:гэж|гэдэгт)\s+(.+)", re.IGNORECASE)
+DEFINITION_NOISE_RE = re.compile(
+    r"(?:хуулиар\s+(?:өөрчлөлт|өөрчлөн|нэмсэн)|хүчингүй\s+болсонд)",
+    re.IGNORECASE,
+)
 LAW_REF_RE = re.compile(
     r"([А-ЯӨҮЁ][А-ЯӨҮЁа-яөүё\s\-]{3,75}\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?)"
 )
@@ -455,6 +460,8 @@ class MongolianLegalParser:
             if clause_match:
                 code = clause_match.group(1).strip()
                 body = clause_match.group(2).strip()
+                if len(re.findall(r"[А-ЯӨҮЁа-яөүё]", body)) < 2:
+                    continue
                 art_from_code = code.split(".")[0]
                 if not current_article_num:
                     current_article_num = art_from_code
@@ -479,6 +486,36 @@ class MongolianLegalParser:
                 )
                 provisions.append(prov)
                 last_prov = prov
+                continue
+
+            slash_match = SLASH_CLAUSE_RE.match(line)
+            if slash_match and (current_paragraph_num or current_article_num):
+                sub_num = slash_match.group(1).strip()
+                body = slash_match.group(2).strip()
+                if len(re.findall(r"[А-ЯӨҮЁа-яөүё]", body)) >= 2:
+                    parent_code = current_paragraph_num or current_article_num
+                    code = f"{parent_code}.{sub_num}"
+                    prov = ParsedProvision(
+                        id=str(uuid.uuid4()),
+                        provision_code=code,
+                        hierarchy_level="clause",
+                        chapter_title=current_chapter,
+                        article_number=current_article_num or parent_code.split(".")[0],
+                        article_title=current_article_title,
+                        paragraph_number=current_paragraph_num,
+                        raw_text=line,
+                        contextual_text=build_context(
+                            current_chapter,
+                            current_article_num or parent_code.split(".")[0],
+                            current_article_title,
+                            current_paragraph_num,
+                            current_paragraph_text,
+                            line,
+                            "clause",
+                        ),
+                    )
+                    provisions.append(prov)
+                    last_prov = prov
                 continue
 
             para_match = PARAGRAPH_RE.match(line)
@@ -593,7 +630,7 @@ class MongolianLegalParser:
                 term = def_match.group(1).strip()
                 def_text = def_match.group(2).strip()
                 norm_term = normalize_term(term)
-                if len(norm_term) >= 2:
+                if len(norm_term) >= 2 and not DEFINITION_NOISE_RE.search(def_text[:120]):
                     definitions.append(
                         ParsedDefinition(
                             id=str(uuid.uuid4()),

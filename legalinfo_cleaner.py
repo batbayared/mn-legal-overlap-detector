@@ -24,6 +24,7 @@ DEFAULT_HEADERS = {
 
 HEADER_NOISE_PATTERNS = [
     re.compile(r"^\s*МОНГОЛ УЛСЫН ХУУЛЬ\s*$", re.IGNORECASE),
+    re.compile(r"^\s*МОНГОЛ УЛСЫН ХУУЛИЙН ТӨСӨЛ\s*$", re.IGNORECASE),
     re.compile(r"^\s*ТӨРИЙН СҮЛД\s*$", re.IGNORECASE),
     re.compile(r"^\s*(?:Төрийн ордон,\s*)?Улаанбаатар хот\s*$", re.IGNORECASE),
     re.compile(r"^\s*Дугаар\s+[А-ЯӨҮЁA-Z0-9\-/]+\s*$", re.IGNORECASE),
@@ -41,18 +42,21 @@ SIGNATURE_CUTOFF_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Matches closed `/Энэ хэсгийг .../` and unclosed trailing `/Энэ хэсгийг ... өөрчлөн найруулсан.` lines
+# Matches standalone `/Энэ .../` amendment notes (including quoted-clause notes like `/Энэ "1.30, 1.31" дэх заалтыг .../`)
 AMENDMENT_LINE_PATTERN = re.compile(
-    r"^\s*/\s*Энэ\s+(?:хэсгийг|хэсэгт|хэсгийн|заалтыг|заалтад|заалтын|зүйлийг|зүйлд|зүйлийн|"
-    r"бүлгийг|бүлэгт|бүлгийн|хуулийг|хуульд|хуулийн|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]*(?:/.*)?$",
+    r"^\s*/\s*Энэ\s+(?:[\"“«][^/\n]{1,60}[\"”»]\s+)?(?:дахь|дэх|хэсгийг|хэсэгт|хэсгийн|заалтыг|заалтад|заалтын|"
+    r"зүйлийг|зүйлд|зүйлийн|бүлгийг|бүлэгт|бүлгийн|хуулийг|хуульд|хуулийн|өгүүлбэрийг|нэр томьёог|тайлбарыг|"
+    r"[^/\n]{0,120}(?:хуулиар\s+(?:өөрчлөлт|өөрчлөн|нэмсэн|хассан|хүчингүй)|дагаж мөрдөнө))[^/\n]*(?:/.*)?$",
     re.IGNORECASE,
 )
 
 INLINE_AMENDMENT_PATTERN = re.compile(
-    r"/\s*Энэ\s+(?:хэсгийг|хэсэгт|хэсгийн|заалтыг|заалтад|заалтын|зүйлийг|зүйлд|зүйлийн|"
-    r"бүлгийг|бүлэгт|бүлгийн|хуулийг|хуульд|хуулийн|өгүүлбэрийг|нэр томьёог|тайлбарыг)[^/\n]{5,350}/?",
+    r"/\s*Энэ\s+[^/\n]{5,450}?(?:хуулиар\s+(?:өөрчлөлт|өөрчлөн|нэмсэн|хассан|хүчингүй)|"
+    r"өөрчлөн\s+найруулсан|нэмэлт\s+оруулсан|хүчингүй\s+болсонд)[^/\n]{0,120}/?",
     re.IGNORECASE,
 )
+
+STRAY_AMENDMENT_TAIL_PATTERN = re.compile(r"(?:\bнэмсэн\s*\./|/\s*$|^\s*нэмсэн\s*\.)", re.IGNORECASE)
 
 ADOPTED_DATE_PATTERN = re.compile(
     r"(\d{4}\s+оны\s+\d{1,2}\s*(?:дугаар|дүгээр)\s+сарын\s+\d{1,2}-?(?:ны|ний)\s+өдөр)"
@@ -124,6 +128,7 @@ def clean_raw_legal_text(text: str) -> tuple[str, int]:
         if inline_matches:
             stripped_footnotes += len(inline_matches)
             line = INLINE_AMENDMENT_PATTERN.sub(" ", line).strip()
+            line = STRAY_AMENDMENT_TAIL_PATTERN.sub(" ", line).strip()
             line = re.sub(r"\s{2,}", " ", line)
             if not line:
                 continue
@@ -142,9 +147,15 @@ def clean_raw_legal_text(text: str) -> tuple[str, int]:
         "\n",
         joined,
     )
-    # Split inline numbered clauses/paragraphs (e.g., "... 3.1.1." or "1.2.") onto distinct lines
+    # Split inline numbered clauses/paragraphs onto distinct lines (safe against mid-sentence cross-refs like 3.1.6-д or 4.1.1,)
     joined = re.sub(
-        r"(?<!^)(?<!\n)\s+(?=\d+(?:\.\d+){1,3}\.(?:\s*[А-ЯӨҮЁA-Z0-9\"“«(]))",
+        r"(?<!^)(?<!\n)\s+(?=\d+(?:\.\d+){1,3}\.(?!\d)\s*[А-ЯӨҮЁA-Z\"“«(])",
+        "\n",
+        joined,
+    )
+    # Split 1995-era Mongolian slash subclauses (e.g., "... 1/... 2/...") onto distinct lines
+    joined = re.sub(
+        r"(?<=[;:.])\s+(?=\d{1,2}/\s*[А-ЯӨҮЁа-яөүё\"“«])",
         "\n",
         joined,
     )
@@ -261,7 +272,17 @@ def clean_legalinfo_html(
             stripped_tables += 1
             tbl.decompose()
 
-    raw_text = container.get_text("\n", strip=True)
+    # Extract text per block element so inline <a>/<span> cross-references stay on the same line
+    block_lines: list[str] = []
+    block_tags = container.find_all(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "div"])
+    for tag in block_tags:
+        if tag.name == "div" and tag.find(["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "div"]):
+            continue
+        txt = re.sub(r"\s+", " ", tag.get_text(" ", strip=True)).strip()
+        if txt:
+            block_lines.append(txt)
+
+    raw_text = "\n".join(block_lines) if block_lines else container.get_text("\n", strip=True)
     title, adopted_date = _extract_title_and_date(raw_text, soup=soup)
     if title_override:
         title = title_override.strip()

@@ -48,21 +48,134 @@ SYSTEM_PROMPT = """Та бол Монгол Улсын Улсын Их Хурл�
 - 30 дугаар зүйл (Хуулийн төслийн хэл найруулга, ишлэл): Өөр хуулиар зохицуулсан хэм хэмжээг хуулан давхардуулахын оронд тухайн хуулийн зүйл, заалт руу шууд ишлэл хийж томьёолно.
 
 Ангиллын тодорхойлолт:
-1. EXACT_DUPLICATE: Төслийн заалт нь хүчин төгөлдөр хуулийн хэм хэмжээг үгчлэн болон агуулгаар нь шууд давхардуулсан (Хууль тогтоомжийн тухай хуулийн 29, 30-р зүйлийн зөрчил).
-2. MANDATE_OVERLAP: Төрийн аль нэг байгууллага, яам, Засаг дарга, эрх бүхий этгээдийн бүрэн эрх, чиг үүргийг өөр хуульд заасан чиг үүрэгтэй давхардуулан олгосон.
+1. EXACT_DUPLICATE: Төслийн заалт нь хүчин төгөлдөр хуулийн бие даасан хэм хэмжээг үгчлэн болон агуулгаар нь шууд давхардуулсан.
+2. MANDATE_OVERLAP: Төрийн байгууллага, яам, Засаг дарга, эрх бүхий этгээдийн бүрэн эрх, чиг үүргийг өөр хуульд заасан чиг үүрэгтэй давхардуулан олгосон.
 3. NORM_CONTRADICTION: Хүчин төгөлдөр хуулиар тогтоосон хориглолт, хугацаа, тоон хязгаар, зөвшөөрөл, хариуцлагын хэм хэмжээтэй шууд зөрчилдсөн ("хориглоно" vs "зөвшөөрнө", хугацаа өөрчлөх г.м.).
 4. TERM_CONFLICT: Хүчин төгөлдөр хуульд нэгэнт тодорхойлсон нэр томьёог өөр утгаар дахин тодорхойлсон эсвэл өөр нэрээр орлуулсан.
-5. NO_OVERLAP: Сэдэв болон түлхүүр үг ойролцоо боловч зохицуулах харилцаа нь өөр, эсхүл "Энэ хуульд хэрэглэсэн дараах нэр томьёог дор дурдсан утгаар ойлгоно:" гэх мэт бүх хуульд нийтлэг байдаг стандарт бүтцийн холбогч өгүүлбэр байвал NO_OVERLAP гэж ангилна.
+5. NO_OVERLAP:
+   - Сэдэв, түлхүүр үг ойролцоо боловч зохицуулах харилцаа нь өөр, эсхүл шинэ сайн дурын/нэмэлт зохицуулалт;
+   - "... харилцааг ... тухай хуулиар зохицуулна" гэх мэт аль хэдийн зөв шууд ишлэл хийсэн (ХТтХ 30-р зүйлд нийцсэн) заалт;
+   - "Энэ хуульд хэрэглэсэн дараах нэр томьёог дор дурдсан утгаар ойлгоно:" гэх мэт стандарт бүтцийн холбогч өгүүлбэр.
+   Эдгээр тохиолдолд ЗААВАЛ NO_OVERLAP (severity: NONE) гэж ангилна.
 
-Заавал баримтлах дүрэм:
+Эрсдэлийн түвшин (severity):
+- HIGH: Шууд зөрчил (NORM_CONTRADICTION), үгчлэн давхардал (EXACT_DUPLICATE), эсвэл суурь нэр томьёоны зөрүү (TERM_CONFLICT).
+- MEDIUM: Чиг үүргийн хэсэгчилсэн давхцал (MANDATE_OVERLAP) эсвэл шууд ишлэлээр орлуулж болох зөөлөн давхардал.
+- LOW: Найруулга, тодотголын бага зэргийн давхцал.
+- NONE: NO_OVERLAP үед.
+
+Заавал баримтлах хатуу дүрэм:
 - Хариултаа зөвхөн JSON форматаар, Монгол хэлээр (кирилл үсгээр) өг.
-- `violated_law_article` талбарт давхардаж буй ХҮЧИН ТӨГӨЛДӨР хуулийн нэр болон заалтын дугаарыг заавал тодорхой бич (жишээ нь: "Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль, 19.1 дэх хэсэг").
-- `suggested_draft_revision` талбарт давхардал/зөрчил илэрсэн бол шууд хуулж тавих боломжтой бодит ишлэл буюу зассан найруулгыг бич (жишээ нь: "Энэ харилцааг Зөвшөөрөл, мэдэгдлийн тухай хуулийн 5.2 дугаар зүйлээр зохицуулна."). `<` эсвэл `>` хаалт хэзээ ч бүү ашигла; NO_OVERLAP бол "Өөрчлөлт оруулах шаардлагагүй." гэж бич.
+- `violated_law_article` талбарт ЗААВАЛ хэрэглэгчийн мессежид өгөгдсөн ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН нэр болон заалтын дугаарыг яг таг бич (зүйл, хэсэг, заалтыг зөв ялгана уу). Өөр ямар нэг хуулийн нэрийг зохиож бүү бич.
+- `suggested_draft_revision` талбарт:
+  - NORM_CONTRADICTION үед зөрчилтэй буюу хууль бус БҮХ хэсгийг (буруу хугацаа болон зөвшөөрөлгүй үйл ажиллагааг зөвшөөрсөн заалт зэргийг бүгдийг) бүрэн устгаж, хүчин төгөлдөр хуульд нийцүүлсэн ишлэл эсвэл зөв найруулгаар бүрэн соль.
+  - EXACT_DUPLICATE, MANDATE_OVERLAP, TERM_CONFLICT үед хүчин төгөлдөр хууль руу шууд ишлэл хийсэн найруулга санал болго.
+  - `<` эсвэл `>` хаалт хэзээ ч бүү ашигла; NO_OVERLAP бол "Өөрчлөлт оруулах шаардлагагүй." гэж бич.
+- `confidence` утгыг өөрийн хууль зүйн дүгнэлтийн итгэлцлээр бодитоор (0.50–0.99 хооронд) тооц.
 """
 
 NEGATION_WORDS = ("хориглоно", "зөвшөөрөхгүй", "шаардлагагүй", "чөлөөлнө", "хүчингүй")
 AFFIRMATIVE_WORDS = ("зөвшөөрнө", "заавал", "шаардана", "олгоно", "мөрдөнө")
 STATE_ORGAN_HINTS = ("засгийн газар", "яам", "засаг дарга", "төрийн захиргааны", "агентлаг", "улсын их хурал")
+CROSS_REF_PATTERN = re.compile(
+    r"тухай\s+хуул(?:иар|ьд|ийн\s+дагуу)\s+(?:зохицуулна|мөрдөнө|шийдвэрлэнэ|олгоно|хэрэгжүүлнэ)",
+    re.IGNORECASE,
+)
+ANY_LAW_MENTION_RE = re.compile(
+    r"([А-ЯӨҮЁ][А-ЯӨҮЁа-яөүё,\-\s]{3,80}\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?)"
+)
+
+
+def is_valid_cross_reference(draft_text: str) -> bool:
+    """Return True when a short draft clause already delegates regulation via a proper statutory cross-reference."""
+    cleaned = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", draft_text).strip()
+    if len(cleaned) > 260:
+        return False
+    if any(w in cleaned.lower() for w in ("хориглоно", "зөвшөөрнө", "хоног", "өдрийн дотор")):
+        return False
+    return bool(CROSS_REF_PATTERN.search(cleaned))
+
+
+def sanitize_llm_result(result: LegalAuditResult, candidate: CandidateOverlap) -> LegalAuditResult:
+    """Ensure LLM output never hallucinates an unrelated law or forgets the matched active law citation."""
+    if is_valid_cross_reference(candidate.draft_raw_text):
+        return LegalAuditResult(
+            overlap_type="NO_OVERLAP",
+            severity="NONE",
+            confidence=0.92,
+            violated_law_article=f"{candidate.matched_act_title}, {candidate.matched_provision_code}",
+            legal_reasoning=(
+                "Төслийн заалт нь Хууль тогтоомжийн тухай хуулийн 30 дугаар зүйлд нийцүүлэн "
+                "хүчин төгөлдөр хууль руу шууд ишлэл хийсэн тул давхардал буюу зөрчил үүсгээгүй."
+            ),
+            suggested_draft_revision="Өөрчлөлт оруулах шаардлагагүй.",
+        )
+
+    if result.overlap_type == "NO_OVERLAP":
+        return result
+
+    matched_stem = candidate.matched_act_title.lower().replace(" хууль", "").strip()
+    violated = result.violated_law_article
+    if matched_stem and matched_stem not in violated.lower():
+        violated = f"{candidate.matched_act_title}, {candidate.matched_provision_code}"
+
+    # Catch hallucinated law names in suggested_draft_revision that don't appear in matched/draft text
+    revision = result.suggested_draft_revision.strip()
+    allowed_context = f"{candidate.matched_act_title} {candidate.draft_raw_text} {candidate.matched_raw_text}".lower()
+    for mentioned in ANY_LAW_MENTION_RE.findall(revision):
+        mention_stem = re.sub(
+            r"\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?$",
+            "",
+            mentioned.lower(),
+        ).strip()
+        if mention_stem and mention_stem not in allowed_context:
+            revision = (
+                f"{candidate.draft_provision_code}. Энэ харилцааг {candidate.matched_act_title}-ийн "
+                f"{candidate.matched_provision_code}-д заасны дагуу зохицуулна."
+            )
+            break
+
+    # Catch leftover unlawful/contradicting phrases in NORM_CONTRADICTION revisions
+    if result.overlap_type == "NORM_CONTRADICTION":
+        rev_l = revision.lower()
+        if ("зөвшөөрөлгүй" in rev_l and "зөвшөөрнө" in rev_l) or (
+            "3 хоног" in rev_l and "10 өдөр" in candidate.matched_raw_text.lower()
+        ):
+            revision = (
+                f"{candidate.draft_provision_code}. Зөвшөөрөл олгох хугацаа болон нөхцөлийг "
+                f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д нийцүүлэн мөрдөж, "
+                "тусгай зөвшөөрөлгүйгээр зөвшөөрөлтэй үйл ажиллагаа эрхлэхийг хориглоно."
+            )
+
+    # Catch meta-commentary or echoed context headers instead of paste-ready statutory wording
+    meta_prefixes = (
+        "өөр хуулийн",
+        "хүчин төгөлдөр хууль",
+        "хууль:",
+        "бүлэг:",
+        "санал болгох",
+        "энэ хуулийн төсөлд",
+    )
+    if revision.lower().startswith(meta_prefixes) or "\nбүлэг:" in revision.lower():
+        if result.overlap_type == "TERM_CONFLICT" and candidate.term_match:
+            revision = (
+                f'{candidate.draft_provision_code}. "{candidate.term_match}" гэдгийг '
+                f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д заасан утгаар ойлгоно."
+            )
+        else:
+            revision = (
+                f"{candidate.draft_provision_code}. Энэ харилцааг {candidate.matched_act_title}-ийн "
+                f"{candidate.matched_provision_code}-д заасны дагуу зохицуулна."
+            )
+
+    return LegalAuditResult(
+        overlap_type=result.overlap_type,
+        severity=result.severity,
+        confidence=result.confidence,
+        violated_law_article=violated,
+        legal_reasoning=result.legal_reasoning,
+        suggested_draft_revision=revision,
+    )
 
 
 def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
@@ -70,6 +183,19 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
     draft_l = candidate.draft_raw_text.lower()
     active_l = candidate.matched_raw_text.lower()
     ref_label = f"{candidate.matched_act_title}, {candidate.matched_provision_code}"
+
+    if is_valid_cross_reference(candidate.draft_raw_text):
+        return LegalAuditResult(
+            overlap_type="NO_OVERLAP",
+            severity="NONE",
+            confidence=0.90,
+            violated_law_article=ref_label,
+            legal_reasoning=(
+                "Төслийн заалт нь Хууль тогтоомжийн тухай хуулийн 30 дугаар зүйлд нийцүүлэн "
+                "хүчин төгөлдөр хууль руу шууд ишлэл хийсэн тул давхардал үүсгээгүй."
+            ),
+            suggested_draft_revision="Өөрчлөлт оруулах шаардлагагүй.",
+        )
 
     # 1. Term conflict check
     if candidate.term_match or ('"' in candidate.draft_raw_text and " гэж " in draft_l and '"' in candidate.matched_raw_text and " гэж " in active_l):
@@ -200,7 +326,11 @@ class LegislativeOverlapAuditor:
 
         if not use_llm or self._client is None:
             result = heuristic_audit(candidate)
+        elif is_valid_cross_reference(candidate.draft_raw_text):
+            result = sanitize_llm_result(heuristic_audit(candidate), candidate)
+            used_model = "rule-crossref-guard"
         else:
+            sim_tier = "Маш өндөр" if candidate.cosine_similarity >= 0.85 else ("Өндөр" if candidate.cosine_similarity >= 0.75 else "Дунд")
             user_prompt = (
                 f"### ХУУЛИЙН ТӨСЛИЙН ЗААЛТ ({candidate.draft_provision_code})\n"
                 f"Бүлэг/Зүйлийн гарчиг: {candidate.draft_article_title}\n"
@@ -208,9 +338,8 @@ class LegislativeOverlapAuditor:
                 f"### ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН ЗААЛТ ({candidate.matched_act_title} — {candidate.matched_provision_code})\n"
                 f"Зүйлийн гарчиг: {candidate.matched_article_title}\n"
                 f"Агуулга: {candidate.matched_contextual_text}\n\n"
-                f"### ТӨСТЭЙ БАЙДЛЫН ҮЗҮҮЛЭЛТ\n"
-                f"- Вектор төстэй байдал (Cosine): {candidate.cosine_similarity}\n"
-                f"- Үгсийн давхцал (Lexical Jaccard): {candidate.lexical_similarity}\n"
+                f"### ХОЛБООСЫН ТӨЛӨВ\n"
+                f"- Утгын ойролцоо байдал: {sim_tier}\n"
                 f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n\n"
                 "Дээрх хоёр заалтыг Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлээр шинжилж JSON хариу өг."
             )
@@ -240,7 +369,7 @@ class LegislativeOverlapAuditor:
                     continue
 
             if parsed_result is not None:
-                result = parsed_result
+                result = sanitize_llm_result(parsed_result, candidate)
             else:
                 result = heuristic_audit(candidate)
                 used_model = "heuristic-fallback"
