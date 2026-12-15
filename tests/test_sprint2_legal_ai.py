@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import time
@@ -783,3 +784,72 @@ def test_kg_analyzer_scales_fast_on_large_active_graph() -> None:
     elapsed = time.perf_counter() - t0
     assert elapsed < 3.0, f"KG analyze took too long on 750 acts (7500 provs): {elapsed:.2f}s"
     assert len(insights) >= 1
+
+
+@pytest.mark.asyncio
+async def test_zzs_generator_chunks_large_proposal_list_and_salvages_truncated_json() -> None:
+    from ai.zzs_generator import _parse_zzs_proposals_json
+
+    truncated = (
+        '{"proposals": ['
+        '{"index": 0, "provision_reference": "1.1", "redraft_proposal": "Эхний бүрэн санал.", "rationale": "Үндэслэл 1."},'
+        '{"index": 1, "provision_reference": "2.1", "redraft_proposal": "Хоёр дахь бүрэн санал.", "rationale": "Үндэслэл 2."},'
+        '{"index": 2, "provision_reference": "3.1", "redraft_proposal": "Дутуу тасарсан текст'
+    )
+    salvaged = _parse_zzs_proposals_json(truncated)
+    assert len(salvaged) == 2
+    assert salvaged[0]["redraft_proposal"] == "Эхний бүрэн санал."
+    assert salvaged[1]["index"] == 1
+
+    # Verify chunking across >= 7 proposals sends <= 3 items per LLM call and returns zero warnings
+    findings = [
+        {
+            "overlap_type": "NORM_CONTRADICTION",
+            "severity": "MEDIUM",
+            "draft_provision_code": f"{i + 1}.1",
+            "draft_raw_text": f"{i + 1}.1. Зөрчилтэй заалт {i + 1}.",
+            "matched_act_title": f"Туршилтын хууль {i + 1}",
+            "matched_provision_code": "5.2",
+            "matched_raw_text": "5.2. Хүчин төгөлдөр заалт.",
+            "matched_source_url": f"https://legalinfo.mn/mn/detail?lawId={1000 + i}",
+        }
+        for i in range(4)
+    ]
+    batch_sizes: list[int] = []
+    auditor = LegislativeOverlapAuditor(api_key="test-key", ai_mode="cloud")
+
+    async def fake_chunk_create(**kwargs):
+        req_payload = json.loads(kwargs["messages"][1]["content"])
+        batch = req_payload["baseline_proposals"]
+        batch_sizes.append(len(batch))
+        out = {
+            "proposals": [
+                {
+                    "index": item["index"],
+                    "provision_reference": item["provision_reference"],
+                    "redraft_proposal": f"LLM санал #{item['index']}: ХТтХ 29-д нийцүүлэх.",
+                    "rationale": f"Үндэслэл #{item['index']}",
+                }
+                for item in batch
+            ]
+        }
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(out, ensure_ascii=False)))],
+            usage=SimpleNamespace(prompt_tokens=40, completion_tokens=30),
+        )
+
+    auditor.client = cast(Any, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_chunk_create))))
+    bundle, zzs_warnings = await ZZSCompanionGenerator().generate_with_llm(
+        draft_title="Олон саналтай хуулийн төсөл",
+        findings=findings,
+        gap_findings=[],
+        kg_insights=[],
+        auditor=auditor,
+        max_proposals=8,
+    )
+    assert zzs_warnings == []
+    assert bundle["engine"] == "llm"
+    assert len(bundle["proposals"]) == 8
+    assert all(sz <= 3 for sz in batch_sizes)
+    assert len(batch_sizes) == 3  # 8 items -> chunks of 3, 3, 2
+    assert bundle["proposals"][7]["redraft_proposal"].startswith("LLM санал #7:")

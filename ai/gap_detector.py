@@ -656,13 +656,13 @@ class LegalGapDetector:
                 resp = await client.chat.completions.create(
                     model=try_model,
                     temperature=0.1,
-                    max_tokens=1500,
+                    max_tokens=3000,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                     response_format={"type": "json_object"},
-                    timeout=45.0,
+                    timeout=60.0,
                 )
                 if hasattr(auditor, "record_usage"):
                     auditor.record_usage(resp, tier="tier1")

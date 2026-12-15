@@ -149,6 +149,44 @@ ZZSLLMEnricher = Callable[
 ]
 
 
+def _parse_zzs_proposals_json(raw_content: str) -> list[dict[str, Any]]:
+    """Parse ZZS LLM JSON output, salvaging complete proposal objects if truncated."""
+    cleaned_json = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        (raw_content or "{}").strip(),
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    try:
+        parsed_json = json.loads(cleaned_json)
+        if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("proposals"), list):
+            raise ValueError("LLM ZZS response missing 'proposals' list")
+        return [item for item in parsed_json["proposals"] if isinstance(item, dict)]
+    except json.JSONDecodeError as orig_exc:
+        match = re.search(r'"proposals"\s*:\s*\[', cleaned_json)
+        if not match:
+            raise orig_exc
+        decoder = json.JSONDecoder()
+        salvaged: list[dict[str, Any]] = []
+        pos = match.end()
+        length = len(cleaned_json)
+        while pos < length:
+            while pos < length and cleaned_json[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= length or cleaned_json[pos] == "]" or cleaned_json[pos] != "{":
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(cleaned_json, pos)
+            except json.JSONDecodeError:
+                break
+            if isinstance(obj, dict):
+                salvaged.append(obj)
+            pos = end_pos
+        if salvaged:
+            return salvaged
+        raise orig_exc
+
+
 class ZZSCompanionGenerator:
     """Generates Mongolian parliamentary ЗЗС and Companion Law Amendment proposals."""
 
@@ -611,60 +649,40 @@ class ZZSCompanionGenerator:
             "хуулийн томьёоллыг найруулна уу.\n"
             "Хатуу дүрэм:\n"
             "- Зөвхөн өгөгдсөн хуулийн нэрс ба ХТтХ 29-30-ийг ашигла; өөр хуулийн нэр бүү зохио.\n"
+            "- Томьёолол болон үндэслэлийг товч, хууль зүйн оновчтой найруулгаар бичнэ үү.\n"
             "- Зөвхөн JSON объект буцаа: "
             '{"proposals": [{"index": 0, "provision_reference": "...", "redraft_proposal": "...", "rationale": "..."}]}'
         )
-        payload_input = {
-            "draft_title": draft_title,
-            "baseline_proposals": [
-                {
-                    "index": idx,
-                    "proposal_type": item["proposal_type"],
-                    "target_law_title": item["target_law_title"],
-                    "provision_reference": item["provision_reference"],
-                    "verbatim_active_text": item["verbatim_active_text"][:500],
-                    "draft_conflict_excerpt": item["draft_conflict_excerpt"][:500],
-                    "baseline_redraft": item["redraft_proposal"],
-                    "baseline_rationale": item["rationale"],
-                }
-                for idx, item in enumerate(bundle_items)
-            ],
-            "kg_insights_summary": [
-                {
-                    "insight_type": ins.get("insight_type"),
-                    "agency_name": ins.get("agency_name"),
-                    "domain_label": ins.get("domain_label"),
-                    "involved_laws": ins.get("involved_laws"),
-                }
-                for ins in kg_insights[:5]
-                if isinstance(ins, dict)
-            ],
-        }
-        user_prompt = json.dumps(payload_input, ensure_ascii=False)
+        kg_summary = [
+            {
+                "insight_type": ins.get("insight_type"),
+                "agency_name": ins.get("agency_name"),
+                "domain_label": ins.get("domain_label"),
+                "involved_laws": ins.get("involved_laws"),
+            }
+            for ins in kg_insights[:5]
+            if isinstance(ins, dict)
+        ]
 
         async def _call_zzs_model(model_name: str, prompt_text: str, tier: str) -> list[dict[str, Any]]:
             resp = await client.chat.completions.create(
                 model=model_name,
                 temperature=0.15,
-                max_tokens=2000,
+                max_tokens=4096,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt_text},
                 ],
                 response_format={"type": "json_object"},
-                timeout=60.0,
+                timeout=90.0,
             )
             if hasattr(auditor, "record_usage"):
                 auditor.record_usage(resp, tier=tier)
             raw_content = resp.choices[0].message.content or "{}"
-            cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE | re.DOTALL)
-            parsed_json = json.loads(cleaned_json)
-            if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("proposals"), list):
-                raise ValueError("LLM ZZS response missing 'proposals' list")
-            return parsed_json["proposals"]
+            return _parse_zzs_proposals_json(raw_content)
 
-        llm_items: Optional[list[dict[str, Any]]] = None
-        errors: list[str] = []
+        by_idx: dict[int, dict[str, Any]] = {}
+        any_llm_succeeded = False
 
         can_two_tier = (
             use_two_tier
@@ -673,68 +691,101 @@ class ZZSCompanionGenerator:
             and bool(strong_model)
             and fast_model != strong_model
         )
-        if can_two_tier:
-            try:
-                tier1_items = await _call_zzs_model(fast_model, user_prompt, tier="tier1")
-                llm_items = tier1_items
-                has_high = any(str(f.get("severity") or "").upper() == "HIGH" for f in findings) or any(
-                    g.severity == "HIGH" for g in converted_gaps
-                )
-                if has_high:
-                    verify_prompt = (
-                        f"{user_prompt}\n\n"
-                        f"Эхний шатны ЗЗС найруулга ({fast_model}):\n"
-                        f"{json.dumps({'proposals': tier1_items}, ensure_ascii=False)}\n"
-                        "Дээрх саналын зүйл заалт, ХТтХ 29-30-ын үндэслэлийг эцсийн байдлаар нягтлан сайжруулж JSON буцаа."
-                    )
-                    for model_name in [strong_model, fallback_model]:
-                        if not model_name:
-                            continue
-                        try:
-                            llm_items = await _call_zzs_model(model_name, verify_prompt, tier="tier2")
-                            break
-                        except Exception as exc:
-                            errors.append(f"{model_name}: {exc}")
-                    else:
-                        warn = (
-                            f"ЗЗС Tier-2 баталгаажуулалт амжилтгүй ({'; '.join(errors)}); "
-                            f"Tier-1 ({fast_model}) найруулгыг хадгаллаа."
-                        )
-                        logger.warning(warn)
-                        warnings.append(warn)
-                        if hasattr(auditor, "record_warning"):
-                            auditor.record_warning(warn, is_fallback=False)
-            except Exception as exc:
-                errors.append(f"{fast_model}: {exc}")
+        has_high = any(str(f.get("severity") or "").upper() == "HIGH" for f in findings) or any(
+            g.severity == "HIGH" for g in converted_gaps
+        )
 
-        if llm_items is None:
-            for model_name in [strong_model, fallback_model]:
-                if not model_name:
-                    continue
+        batch_size = 3
+        total_items = len(bundle_items)
+        for batch_num, start in enumerate(range(0, total_items, batch_size), start=1):
+            batch_indices = range(start, min(start + batch_size, total_items))
+            payload_input = {
+                "draft_title": draft_title,
+                "baseline_proposals": [
+                    {
+                        "index": idx,
+                        "proposal_type": bundle_items[idx]["proposal_type"],
+                        "target_law_title": bundle_items[idx]["target_law_title"],
+                        "provision_reference": bundle_items[idx]["provision_reference"],
+                        "verbatim_active_text": bundle_items[idx]["verbatim_active_text"][:500],
+                        "draft_conflict_excerpt": bundle_items[idx]["draft_conflict_excerpt"][:500],
+                        "baseline_redraft": bundle_items[idx]["redraft_proposal"],
+                        "baseline_rationale": bundle_items[idx]["rationale"],
+                    }
+                    for idx in batch_indices
+                ],
+                "kg_insights_summary": kg_summary,
+            }
+            user_prompt = json.dumps(payload_input, ensure_ascii=False)
+
+            batch_items_out: Optional[list[dict[str, Any]]] = None
+            batch_errors: list[str] = []
+
+            if can_two_tier:
                 try:
-                    llm_items = await _call_zzs_model(model_name, user_prompt, tier="tier2")
-                    break
+                    tier1_items = await _call_zzs_model(fast_model, user_prompt, tier="tier1")
+                    batch_items_out = tier1_items
+                    if has_high:
+                        verify_prompt = (
+                            f"{user_prompt}\n\n"
+                            f"Эхний шатны ЗЗС найруулга ({fast_model}):\n"
+                            f"{json.dumps({'proposals': tier1_items}, ensure_ascii=False)}\n"
+                            "Дээрх саналын зүйл заалт, ХТтХ 29-30-ын үндэслэлийг эцсийн байдлаар нягтлан сайжруулж JSON буцаа."
+                        )
+                        t2_errors: list[str] = []
+                        for model_name in [strong_model, fallback_model]:
+                            if not model_name:
+                                continue
+                            try:
+                                batch_items_out = await _call_zzs_model(model_name, verify_prompt, tier="tier2")
+                                break
+                            except Exception as exc:
+                                t2_errors.append(f"{model_name}: {exc}")
+                        else:
+                            warn = (
+                                f"ЗЗС багц #{batch_num} Tier-2 баталгаажуулалт амжилтгүй ({'; '.join(t2_errors)}); "
+                                f"Tier-1 ({fast_model}) найруулгыг хадгаллаа."
+                            )
+                            logger.warning(warn)
+                            warnings.append(warn)
+                            if hasattr(auditor, "record_warning"):
+                                auditor.record_warning(warn, is_fallback=False)
                 except Exception as exc:
-                    errors.append(f"{model_name}: {exc}")
+                    batch_errors.append(f"{fast_model}: {exc}")
 
-        if llm_items is None:
-            msg = f"ЗЗС-ийн LLM найруулга амжилтгүй боллоо: {'; '.join(errors) or 'unknown error'}"
-            logger.warning(msg)
-            warnings.append(msg)
-            if hasattr(auditor, "record_warning"):
-                auditor.record_warning(msg, is_fallback=True)
+            if batch_items_out is None:
+                for model_name in [strong_model, fallback_model]:
+                    if not model_name:
+                        continue
+                    try:
+                        batch_items_out = await _call_zzs_model(model_name, user_prompt, tier="tier2")
+                        break
+                    except Exception as exc:
+                        batch_errors.append(f"{model_name}: {exc}")
+
+            if batch_items_out is None:
+                warn = (
+                    f"ЗЗС багц #{batch_num}-ийн LLM найруулга амжилтгүй боллоо: "
+                    f"{'; '.join(batch_errors) or 'unknown error'}"
+                )
+                logger.warning(warn)
+                warnings.append(warn)
+                if hasattr(auditor, "record_warning"):
+                    auditor.record_warning(warn, is_fallback=True)
+            else:
+                any_llm_succeeded = True
+                for pos, item in enumerate(batch_items_out):
+                    if not isinstance(item, dict):
+                        continue
+                    raw_idx = item.get("index", start + pos)
+                    try:
+                        idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        idx = start + pos
+                    by_idx[idx] = item
+
+        if not any_llm_succeeded:
             return (_build_bundle(bundle_items, "deterministic_fallback"), warnings)
-
-        by_idx: dict[int, dict[str, Any]] = {}
-        for pos, item in enumerate(llm_items):
-            if not isinstance(item, dict):
-                continue
-            raw_idx = item.get("index", pos)
-            try:
-                idx = int(raw_idx)
-            except (TypeError, ValueError):
-                idx = pos
-            by_idx[idx] = item
 
         enriched: list[dict[str, str]] = []
         for idx, base in enumerate(bundle_items):
