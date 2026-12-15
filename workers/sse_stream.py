@@ -42,7 +42,7 @@ async def stream_audit_job_events(
     job_store: Any,
     job_id: str,
     poll_interval: float = 0.5,
-    timeout_seconds: float = 300.0,
+    timeout_seconds: float = 1800.0,
     emit_heartbeats: bool = True,
     heartbeat_interval: float = 10.0,
 ) -> AsyncIterator[str]:

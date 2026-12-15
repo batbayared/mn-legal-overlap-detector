@@ -739,3 +739,43 @@ def test_dan_callback_auto_provisions_user_in_store(tmp_path: Path, monkeypatch:
         json={"code": "dan-auth-code-99", "state": r_login_2.json()["state"]},
     )
     assert r_cb_2.status_code == 401
+
+
+def test_get_single_audit_run_endpoint_owner_admin_and_rbac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'audit_get.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "true")
+    monkeypatch.setenv("DEV_SEED_PASSWORD", "test-pass-123")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-key-at-least-32-bytes")
+    init_runtime()
+
+    client = TestClient(app)
+    r_adm = client.post("/api/v1/auth/login", json={"username": "admin", "password": "test-pass-123"})
+    r_law = client.post("/api/v1/auth/login", json={"username": "analyst", "password": "test-pass-123"})
+    r_rdr = client.post("/api/v1/auth/login", json={"username": "reader", "password": "test-pass-123"})
+    assert r_adm.status_code == 200 and r_law.status_code == 200 and r_rdr.status_code == 200
+
+    adm_hdr = {"Authorization": f"Bearer {r_adm.json()['access_token']}"}
+    law_hdr = {"Authorization": f"Bearer {r_law.json()['access_token']}"}
+    rdr_hdr = {"Authorization": f"Bearer {r_rdr.json()['access_token']}"}
+
+    r_audit = client.post(
+        "/api/v1/drafts/audit/text",
+        headers=law_hdr,
+        json={"title": "Хувь хүний өгөгдөл шалгах төсөл", "raw_text": "1 дүгээр зүйл. Зорилт\n1.1. Энэ хуулийн зорилт нь туршилт.", "use_llm": False},
+    )
+    assert r_audit.status_code == 200
+    audit_id = r_audit.json()["audit_id"]
+
+    # Owner and admin can fetch full report
+    r_own = client.get(f"/api/v1/audits/{audit_id}", headers=law_hdr)
+    assert r_own.status_code == 200
+    assert r_own.json()["audit_id"] == audit_id
+
+    r_get_adm = client.get(f"/api/v1/audits/{audit_id}", headers=adm_hdr)
+    assert r_get_adm.status_code == 200
+
+    # Different non-admin user gets 403; nonexistent ID gets 404
+    assert client.get(f"/api/v1/audits/{audit_id}", headers=rdr_hdr).status_code == 403
+    assert client.get("/api/v1/audits/00000000-0000-0000-0000-000000000999", headers=adm_hdr).status_code == 404

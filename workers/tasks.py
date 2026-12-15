@@ -714,39 +714,58 @@ class AuditJobManager:
             )
 
             use_llm = bool(payload.get("use_llm", False))
+            self.job_store.update_job(
+                job_id,
+                status="running",
+                progress=total,
+                total=total,
+                message=(
+                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ (LLM / цоорхой / ЗЗС) хийж байна..."
+                    if use_llm
+                    else f"{total}/{total} заалт шалгагдлаа. Тайлан бэлтгэж байна..."
+                ),
+            )
+            warnings: list[str] = []
             if use_llm:
-                raw_findings = asyncio.run(
-                    self.auditor.audit_candidates(
+
+                async def _run_all_llm_sync() -> tuple[
+                    list[dict[str, Any]],
+                    list[dict[str, Any]],
+                    list[dict[str, Any]],
+                    list[str],
+                    list[dict[str, Any]],
+                ]:
+                    llm_warns: list[str] = []
+                    findings_res = await self.auditor.audit_candidates(
                         filtered_candidates,
                         use_llm=True,
                         max_concurrency=int(payload.get("max_concurrency", 5)),
                     )
-                )
-            else:
-                raw_findings = [self._audit_candidate_sync(cand, use_llm=False) for cand in filtered_candidates]
-            warnings: list[str] = []
-            if use_llm:
-                gaps_out, gap_warns = asyncio.run(self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor))
-                warnings.extend(gap_warns)
-            else:
-                gaps_out = [asdict(g) for g in self.gap_detector.analyze(parsed)]
-
-            active_graph = self._load_active_kg_graph()
-            kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
-            if use_llm:
-                zzs_bundle, zzs_warns = asyncio.run(
-                    self.zzs_generator.generate_with_llm(
+                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor)
+                    llm_warns.extend(g_warns)
+                    graph = await asyncio.to_thread(self._load_active_kg_graph)
+                    kg_res = [
+                        asdict(k)
+                        for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, graph, findings_res)
+                    ]
+                    zzs_bundle, z_warns = await self.zzs_generator.generate_with_llm(
                         parsed.title,
-                        [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
-                        gaps_out,
-                        kg_out,
+                        [f for f in findings_res if f.get("overlap_type") != "NO_OVERLAP"],
+                        gaps_res,
+                        kg_res,
                         auditor=self.auditor,
                         use_llm=True,
                     )
-                )
-                zzs_out = list(zzs_bundle.get("proposals") or [])
-                warnings.extend(zzs_warns)
+                    llm_warns.extend(z_warns)
+                    return findings_res, gaps_res, kg_res, llm_warns, list(zzs_bundle.get("proposals") or [])
+
+                raw_findings, gaps_out, kg_out, llm_w, zzs_out = asyncio.run(_run_all_llm_sync())
+                warnings.extend(llm_w)
             else:
+                raw_findings = [self._audit_candidate_sync(cand, use_llm=False) for cand in filtered_candidates]
+                gaps_out = [asdict(g) for g in self.gap_detector.analyze(parsed)]
+                active_graph = self._load_active_kg_graph()
+                kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
                 zzs_out = [
                     asdict(z)
                     for z in self.zzs_generator.generate(
@@ -863,6 +882,18 @@ class AuditJobManager:
             )
 
             use_llm = bool(payload.get("use_llm", False))
+            await asyncio.to_thread(
+                self.job_store.update_job,
+                job_id,
+                status="running",
+                progress=total,
+                total=total,
+                message=(
+                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ (LLM / цоорхой / ЗЗС) хийж байна..."
+                    if use_llm
+                    else f"{total}/{total} заалт шалгагдлаа. Тайлан бэлтгэж байна..."
+                ),
+            )
             if use_llm:
                 raw_findings = await self.auditor.audit_candidates(
                     filtered_candidates,

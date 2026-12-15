@@ -1272,8 +1272,18 @@ async def stream_audit_job(
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
     _check_job_access(job, user)
     return StreamingResponse(
-        stream_audit_job_events(state.job_store, job_id, poll_interval=0.5, emit_heartbeats=True),
+        stream_audit_job_events(
+            state.job_store,
+            job_id,
+            poll_interval=0.5,
+            timeout_seconds=1800.0,
+            emit_heartbeats=True,
+        ),
         media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -1464,6 +1474,18 @@ async def compare_audit_versions(
         "remaining": remaining,
         "new": newly_added,
     }
+
+
+@app.get("/api/v1/audits/{audit_id}")
+async def get_audit_run_endpoint(
+    audit_id: str,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    report = await asyncio.to_thread(_load_audit_report_for_user, audit_id, user)
+    if report is None:
+        raise HTTPException(status_code=404, detail=f"Audit report not found: {audit_id}")
+    return report
 
 
 @app.delete("/api/v1/audits/{audit_id}")

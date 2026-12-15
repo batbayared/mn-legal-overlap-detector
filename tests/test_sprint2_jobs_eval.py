@@ -352,3 +352,11 @@ def test_golden_dataset_60_cases_and_zero_cost_benchmark(monkeypatch: pytest.Mon
     assert report["hallucination_rate"] == 0.0
     assert report["llm_call_reduction_pct"] >= 50.0
     assert report["gap_check_pass_rate"] >= 0.90
+
+
+def test_sse_stream_default_timeout_supports_large_bills():
+    import inspect
+
+    sig = inspect.signature(stream_audit_job_events)
+    default_timeout = sig.parameters["timeout_seconds"].default
+    assert isinstance(default_timeout, float) and default_timeout >= 1800.0

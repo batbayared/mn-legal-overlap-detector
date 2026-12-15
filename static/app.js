@@ -492,59 +492,103 @@
     sseProgressText.textContent = message || "Шинжилгээ үргэлжилж байна...";
   }
 
-  async function consumeSseJobStream(streamUrl, statusUrl) {
-    const resp = await apiFetch(streamUrl, {
-      headers: { Accept: "text/event-stream" }
-    });
-    if (!resp.ok || !resp.body) {
-      throw new Error(await extractErrorMessage(resp, "SSE урсгал холбогдож чадсангүй"));
+  async function pollJobUntilDone(statusUrl, maxWaitMs = 1800000) {
+    const startMs = Date.now();
+    while (Date.now() - startMs < maxWaitMs) {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const jobResp = await apiFetch(statusUrl);
+      if (!jobResp.ok) continue;
+      const job = await jobResp.json();
+      updateSseProgress(
+        job.progress || 0,
+        job.total || 0,
+        job.message || "Аудит үргэлжилж байна...",
+        job.percent
+      );
+      if (job.status === "completed") {
+        return job.result_json || null;
+      }
+      if (job.status === "failed") {
+        throw new Error(job.error_text || job.message || "Аудитын ажил амжилтгүй боллоо");
+      }
     }
+    throw new Error("Аудитын хүлээлгийн хугацаа хэтэрлээ.");
+  }
 
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
+  async function consumeSseJobStream(streamUrl, statusUrl) {
     let finalReport = null;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() || "";
-
-      for (const frame of frames) {
-        const lines = frame.split("\n");
-        const dataLines = lines
-          .filter((l) => l.startsWith("data:"))
-          .map((l) => l.slice(5).trim());
-        if (dataLines.length === 0) continue;
-
-        let payload;
-        try {
-          payload = JSON.parse(dataLines.join("\n"));
-        } catch {
-          continue;
+    try {
+      const resp = await apiFetch(streamUrl, {
+        headers: { Accept: "text/event-stream" }
+      });
+      if (!resp.ok || !resp.body) {
+        if (statusUrl) {
+          return await pollJobUntilDone(statusUrl);
         }
+        throw new Error(await extractErrorMessage(resp, "SSE урсгал холбогдож чадсангүй"));
+      }
 
-        updateSseProgress(payload.progress || 0, payload.total || 0, payload.message, payload.percent);
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
 
-        if (payload.status === "failed") {
-          throw new Error(payload.error_text || payload.message || "Аудитын ажил амжилтгүй боллоо");
-        }
-        if (payload.status === "completed") {
-          if (payload.result_json) {
-            finalReport = payload.result_json;
-          } else if (statusUrl) {
-            const jobResp = await apiFetch(statusUrl);
-            if (jobResp.ok) {
-              const jobData = await jobResp.json();
-              finalReport = jobData.result_json || null;
-            }
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const lines = frame.split("\n");
+          const dataLines = lines
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).trim());
+          if (dataLines.length === 0) continue;
+
+          let payload;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch {
+            continue;
           }
-          return finalReport;
+
+          updateSseProgress(payload.progress || 0, payload.total || 0, payload.message, payload.percent);
+
+          if (payload.status === "failed") {
+            const errTxt = String(payload.error_text || "");
+            if (statusUrl && errTxt.includes("SSE stream timed out")) {
+              return await pollJobUntilDone(statusUrl);
+            }
+            throw new Error(payload.error_text || payload.message || "Аудитын ажил амжилтгүй боллоо");
+          }
+          if (payload.status === "completed") {
+            if (payload.result_json) {
+              finalReport = payload.result_json;
+            } else if (statusUrl) {
+              const jobResp = await apiFetch(statusUrl);
+              if (jobResp.ok) {
+                const jobData = await jobResp.json();
+                finalReport = jobData.result_json || null;
+              }
+            }
+            return finalReport;
+          }
         }
       }
+    } catch (err) {
+      if (statusUrl && !finalReport) {
+        const errMsg = String((err && err.message) || "");
+        if (!errMsg.includes("Аудитын ажил амжилтгүй боллоо")) {
+          return await pollJobUntilDone(statusUrl);
+        }
+      }
+      throw err;
+    }
+
+    if (!finalReport && statusUrl) {
+      return await pollJobUntilDone(statusUrl);
     }
     return finalReport;
   }
@@ -1212,6 +1256,7 @@
                   const findingsCount =
                     item.total_findings ??
                     (item.summary && item.summary.total_findings) ??
+                    (item.summary_json && item.summary_json.total_findings) ??
                     (item.result_json && item.result_json.summary && item.result_json.summary.total_findings) ??
                     "—";
                   return `
@@ -1222,11 +1267,7 @@
                       <td>${escapeHtml(formatDateTime(item.created_at || item.updated_at))}</td>
                       <td>
                         <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-                          ${
-                            item.result_json
-                              ? `<button type="button" class="btn btn-secondary" data-open-history="${idx}">Тайлан нээх</button>`
-                              : `<span style="color:var(--text-muted); font-size:0.78rem;">Харьцуулалтад бэлэн</span>`
-                          }
+                          <button type="button" class="btn btn-secondary" data-open-history="${idx}">📂 Тайлан нээх</button>
                           <button type="button" class="btn btn-secondary btn-danger-outline" data-delete-history="${escapeHtml(id)}">🗑️ Устгах</button>
                         </div>
                       </td>
@@ -1240,12 +1281,36 @@
       `;
 
       listEl.querySelectorAll("[data-open-history]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
           const item = historyItems[Number(btn.dataset.openHistory)];
-          if (item && item.result_json) {
+          if (!item) return;
+          if (item.result_json) {
             renderReport(item.result_json);
             document.querySelector('.nav-tab[data-tab="audit"]').click();
             showToast("Түүхийн тайлан ачааллаа");
+            return;
+          }
+          const auditId = item.id || item.job_id || item.audit_id;
+          if (!auditId) return;
+          btn.disabled = true;
+          try {
+            const resp = await apiFetch(`/api/v1/audits/${encodeURIComponent(auditId)}`);
+            if (resp.status === 401) {
+              showToast("Тайлан үзэхийн тулд нэвтэрнэ үү");
+              openLoginModal();
+              return;
+            }
+            if (!resp.ok) {
+              throw new Error(await extractErrorMessage(resp, "Тайлан ачаалж чадсангүй"));
+            }
+            const report = await resp.json();
+            renderReport(report);
+            document.querySelector('.nav-tab[data-tab="audit"]').click();
+            showToast("Түүхийн тайлан ачааллаа");
+          } catch (err) {
+            showToast(`Алдаа: ${err.message}`);
+          } finally {
+            btn.disabled = false;
           }
         });
       });
