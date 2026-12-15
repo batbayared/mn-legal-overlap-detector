@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -237,3 +240,59 @@ class TestTelemetryManager:
         assert tm.check_and_consume_quota("user-a", daily_limit=2, raise_on_exceed=False) is False
         assert tm.check_and_consume_quota("user-b", daily_limit=2) is True
         assert tm.snapshot()["quota_usage"] == {"user-a": 2, "user-b": 1}
+
+
+class TestOfflineMigrationKit:
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_offline_compose_enforces_zero_egress_and_offline_env(self) -> None:
+        compose_offline = yaml.safe_load((self.ROOT / "docker-compose.offline.yml").read_text(encoding="utf-8"))
+        for svc_name in ("api", "worker"):
+            svc = compose_offline["services"][svc_name]
+            assert svc["build"]["args"]["INSTALL_LOCAL_EMBEDDINGS"] == "true"
+            env = svc["environment"]
+            assert env["AI_MODE"] == "onprem"
+            assert env["EMBEDDING_PROVIDER"] == "local"
+            assert env["HF_HUB_OFFLINE"] == "1"
+            assert env["TRANSFORMERS_OFFLINE"] == "1"
+            assert env["OPENROUTER_API_KEY"] == ""
+            assert env["DAN_SSO_ENABLED"] == "false"
+            assert "./offline-models:/models:ro" in svc["volumes"]
+
+        assert compose_offline["networks"]["backend"]["internal"] is True
+
+    def test_dev_compose_worker_uses_workers_celery_app(self) -> None:
+        compose_dev = yaml.safe_load((self.ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+        worker = compose_dev["services"]["worker"]
+        assert worker["build"]["dockerfile"] == "Dockerfile.worker"
+        assert "workers.celery_app" in worker["command"]
+        assert "tasks.celery_app" not in worker["command"]
+
+    def test_offline_bundle_script_passes_bash_syntax_check(self) -> None:
+        script_path = self.ROOT / "scripts" / "offline_bundle.sh"
+        assert script_path.is_file()
+        proc = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+
+    def test_dockerfiles_set_pythonpath_and_celery_imports_from_non_root_cwd(self) -> None:
+        for df_name in ("Dockerfile", "Dockerfile.worker"):
+            content = (self.ROOT / df_name).read_text(encoding="utf-8")
+            assert "PYTHONPATH=/app" in content, f"{df_name} missing PYTHONPATH=/app"
+
+        # Verify importing workers.celery_app / workers.tasks succeeds even if CWD != repo root
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.ROOT)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os; os.chdir('/tmp'); import workers.celery_app; import workers.tasks; import db.postgres_store; print('OK')",
+            ],
+            cwd="/tmp",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "OK" in proc.stdout

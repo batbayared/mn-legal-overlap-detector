@@ -504,22 +504,57 @@ def extract_domain_labels(text: str, article_title: str = "") -> list[str]:
     return ["Ерөнхий төрийн удирдлага"]
 
 
-def _extract_law_references(text: str, known_titles: list[str] | None = None) -> list[str]:
+_TUKHAI_KHUUL_SUFFIX_RE = re.compile(r"\s+тухай\s+хууль$", re.IGNORECASE)
+
+
+def _precompute_known_title_stems(
+    known_titles: Optional[list[str]] = None,
+) -> list[tuple[str, str, str]]:
+    """Precompute deduplicated `(stem_lower, title_clean, norm)` tuples once per corpus batch."""
+    stems: list[tuple[str, str, str]] = []
+    seen_stems: set[str] = set()
+    for title in list(known_titles or []) + list(HUB_LAW_HINTS):
+        title_clean = title.strip()
+        if not title_clean:
+            continue
+        stem = _TUKHAI_KHUUL_SUFFIX_RE.sub("", title_clean).strip().lower()
+        if not stem or len(stem) < 4 or stem in seen_stems:
+            continue
+        seen_stems.add(stem)
+        stems.append((stem, title_clean, _canonicalize_law_name(title_clean)))
+    return stems
+
+
+def _extract_law_references(
+    text: str,
+    known_titles: list[str] | None = None,
+    *,
+    precomputed_stems: Optional[list[tuple[str, str, str]]] = None,
+) -> list[str]:
     """Extract referenced Mongolian law titles, including titles with commas like 'Зөвшөөрөл, мэдэгдлийн тухай хууль'."""
     found: list[str] = []
     seen_norms: set[str] = set()
     low = text.lower()
+    if "хуул" not in low:
+        return found
 
-    # 1. Exact stem match against known active/hub law titles (handles commas & conjunctions accurately)
-    for title in list(known_titles or []) + list(HUB_LAW_HINTS):
-        stem = re.sub(r"\s+тухай\s+хууль$", "", title.strip(), flags=re.IGNORECASE)
-        if not stem or len(stem) < 4:
-            continue
-        if re.search(rf"{re.escape(stem.lower())}\s+тухай\s+хуул", low):
-            norm = _canonicalize_law_name(title)
+    stems = (
+        precomputed_stems
+        if precomputed_stems is not None
+        else _precompute_known_title_stems(known_titles)
+    )
+
+    # 1. Exact stem match against known active/hub law titles (C-speed substring pre-filter)
+    for stem_low, title_clean, norm in stems:
+        if stem_low in low and "тухай хуул" in low:
+            if f"{stem_low} тухай хуул" in low or re.search(rf"{re.escape(stem_low)}\s+тухай\s+хуул", low):
+                if norm not in seen_norms:
+                    seen_norms.add(norm)
+                    found.append(title_clean)
+        elif stem_low in low and re.search(rf"{re.escape(stem_low)}\s+тухай\s+хуул", low):
             if norm not in seen_norms:
                 seen_norms.add(norm)
-                found.append(title.strip())
+                found.append(title_clean)
 
     # 2. Regex extraction splitting on conjunctions so adjacent laws are not merged
     for segment in re.split(r"\s+(?:болон|эсхүл|ба|мөн)\s+", text):
@@ -712,6 +747,8 @@ class KnowledgeGraphAnalyzer:
         is_draft: bool,
         known_titles: Optional[list[str]] = None,
         edge_metadata: Optional[dict[str, dict[str, str]]] = None,
+        *,
+        precomputed_stems: Optional[list[tuple[str, str, str]]] = None,
     ) -> _NormalizedActNode:
         norm_title = _canonicalize_law_name(parsed.title)
         node = _NormalizedActNode(
@@ -751,7 +788,11 @@ class KnowledgeGraphAnalyzer:
                             "domain_unspecified": False,
                         }
                     )
-            for ref_clean in _extract_law_references(prov.raw_text, known_titles=known_titles):
+            for ref_clean in _extract_law_references(
+                prov.raw_text,
+                known_titles=known_titles,
+                precomputed_stems=precomputed_stems,
+            ):
                 ref_norm = _canonicalize_law_name(ref_clean)
                 if ref_norm and ref_norm != norm_title:
                     key = (ref_norm, prov.provision_code or prov.raw_text[:60])
@@ -865,6 +906,8 @@ class KnowledgeGraphAnalyzer:
         self,
         item: dict[str, Any],
         known_titles: Optional[list[str]] = None,
+        *,
+        precomputed_stems: Optional[list[tuple[str, str, str]]] = None,
     ) -> _NormalizedActNode:
         title = str(item.get("title") or item.get("act_title") or "Тодорхойгүй хууль").strip()
         src_url = resolve_verified_legalinfo_url(
@@ -874,7 +917,13 @@ class KnowledgeGraphAnalyzer:
         )
         parsed_obj = item.get("parsed")
         if isinstance(parsed_obj, ParsedActResult):
-            return self._normalize_parsed_act(parsed_obj, src_url, is_draft=False, known_titles=known_titles)
+            return self._normalize_parsed_act(
+                parsed_obj,
+                src_url,
+                is_draft=False,
+                known_titles=known_titles,
+                precomputed_stems=precomputed_stems,
+            )
 
         provisions: list[ParsedProvision] = []
         for idx, raw_p in enumerate(item.get("provisions") or [], start=1):
@@ -1001,6 +1050,7 @@ class KnowledgeGraphAnalyzer:
             is_draft=False,
             known_titles=known_titles,
             edge_metadata=edge_metadata,
+            precomputed_stems=precomputed_stems,
         )
 
         # Support shorthand mandates & referenced_laws fields in active_acts_graph
@@ -1079,17 +1129,24 @@ class KnowledgeGraphAnalyzer:
             for a in active_acts_graph
             if a.get("title") or a.get("act_title")
         ]
+        precomputed_stems = _precompute_known_title_stems(known_titles)
         draft_node = self._normalize_parsed_act(
             draft_parsed,
             source_url=KHTTKH_SOURCE_URL,
             is_draft=True,
             known_titles=known_titles,
+            precomputed_stems=precomputed_stems,
         )
         active_nodes: list[_NormalizedActNode] = [
-            self._normalize_act_dict(act_dict, known_titles=known_titles)
+            self._normalize_act_dict(act_dict, known_titles=known_titles, precomputed_stems=precomputed_stems)
             for act_dict in active_acts_graph
         ]
         node_by_norm: dict[str, _NormalizedActNode] = {n.norm_title: n for n in active_nodes}
+
+        active_mandates_by_agency: dict[str, list[tuple[_NormalizedActNode, dict[str, Any]]]] = defaultdict(list)
+        for a_node in active_nodes:
+            for a_m in a_node.mandates:
+                active_mandates_by_agency[a_m["norm_agency"]].append((a_node, a_m))
 
         insights: list[KGOverlapInsight] = []
 
@@ -1104,46 +1161,43 @@ class KnowledgeGraphAnalyzer:
             if norm_ag not in IMPLEMENTING_AGENCY_NAMES:
                 continue
 
-            for a_node in active_nodes:
-                for a_m in a_node.mandates:
-                    if a_m["norm_agency"] != norm_ag:
-                        continue
-                    shared_domains = [d for d in d_m["domains"] if d in a_m["domains"]]
-                    # Strip agency name before measuring subject-matter lexical similarity
-                    d_subj = re.sub(re.escape(norm_ag), " ", d_m["raw_text"].lower())
-                    a_subj = re.sub(re.escape(a_m["norm_agency"]), " ", a_m["raw_text"].lower())
-                    lex = lexical_jaccard(d_subj, a_subj) if (d_subj.strip() and a_subj.strip()) else 0.0
-                    shared_actions = d_m["actions"] & a_m["actions"]
-                    fallback_domain = "Ерөнхий төрийн удирдлага"
-                    both_specific = (
-                        fallback_domain not in d_m["domains"]
-                        and fallback_domain not in a_m["domains"]
-                    )
-                    allow_unscoped_regulator = (
-                        bool(a_m.get("domain_unspecified"))
-                        and norm_ag not in _GENERIC_ORGAN_NAMES
-                        and norm_ag not in {"монгол улсын засгийн газар", "засгийн газар", "засаг дарга"}
-                    )
-                    if both_specific and not shared_domains:
-                        continue
-                    if not shared_domains and not allow_unscoped_regulator and lex < 0.25:
-                        continue
+            d_subj = d_m["raw_text"].lower().replace(norm_ag, " ")
+            for a_node, a_m in active_mandates_by_agency.get(norm_ag, ()):
+                shared_domains = [d for d in d_m["domains"] if d in a_m["domains"]]
+                # Strip agency name before measuring subject-matter lexical similarity
+                a_subj = a_m["raw_text"].lower().replace(a_m["norm_agency"], " ")
+                lex = lexical_jaccard(d_subj, a_subj) if (d_subj.strip() and a_subj.strip()) else 0.0
+                shared_actions = d_m["actions"] & a_m["actions"]
+                fallback_domain = "Ерөнхий төрийн удирдлага"
+                both_specific = (
+                    fallback_domain not in d_m["domains"]
+                    and fallback_domain not in a_m["domains"]
+                )
+                allow_unscoped_regulator = (
+                    bool(a_m.get("domain_unspecified"))
+                    and norm_ag not in _GENERIC_ORGAN_NAMES
+                    and norm_ag not in {"монгол улсын засгийн газар", "засгийн газар", "засаг дарга"}
+                )
+                if both_specific and not shared_domains:
+                    continue
+                if not shared_domains and not allow_unscoped_regulator and lex < 0.25:
+                    continue
 
-                    domain_label = shared_domains[0] if shared_domains else d_m["domains"][0]
-                    group_key = (norm_ag, domain_label)
-                    entry = collision_groups.setdefault(
-                        group_key,
-                        {
-                            "agency_name": d_m["agency_name"],
-                            "domain_label": domain_label,
-                            "draft_mandate": d_m,
-                            "active_hits": [],
-                            "seen_acts": set(),
-                        },
-                    )
-                    if a_node.norm_title not in entry["seen_acts"]:
-                        entry["seen_acts"].add(a_node.norm_title)
-                        entry["active_hits"].append((a_node, a_m, lex, bool(shared_actions)))
+                domain_label = shared_domains[0] if shared_domains else d_m["domains"][0]
+                group_key = (norm_ag, domain_label)
+                entry = collision_groups.setdefault(
+                    group_key,
+                    {
+                        "agency_name": d_m["agency_name"],
+                        "domain_label": domain_label,
+                        "draft_mandate": d_m,
+                        "active_hits": [],
+                        "seen_acts": set(),
+                    },
+                )
+                if a_node.norm_title not in entry["seen_acts"]:
+                    entry["seen_acts"].add(a_node.norm_title)
+                    entry["active_hits"].append((a_node, a_m, lex, bool(shared_actions)))
 
         for entry in collision_groups.values():
             d_m = entry["draft_mandate"]
@@ -1233,6 +1287,7 @@ class KnowledgeGraphAnalyzer:
 
         # (b) Draft title or overlap findings altering/contradicting a hub/active law
         draft_norm_title = draft_node.norm_title
+        draft_text_all = " ".join(p.raw_text for p in draft_parsed.provisions).lower()
         for a_node in active_nodes:
             stem = re.sub(r"\s+тухай\s+хууль$", "", a_node.norm_title).strip()
             if stem and len(stem) >= 5 and stem in draft_norm_title and a_node.norm_title != draft_norm_title:
@@ -1246,7 +1301,6 @@ class KnowledgeGraphAnalyzer:
 
             # Domain-level contradiction/impact on hub laws (e.g. permit/environment hub laws)
             if any(hub in a_node.norm_title for hub in HUB_LAW_HINTS):
-                draft_text_all = " ".join(p.raw_text for p in draft_parsed.provisions).lower()
                 if "зөвшөөрөл" in a_node.norm_title and ("тусгай зөвшөөрөл" in draft_text_all or "зөвшөөрөл" in draft_text_all):
                     prov_hit = next(
                         (p for p in draft_parsed.provisions if "зөвшөөрөл" in p.raw_text.lower()),

@@ -60,23 +60,36 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+      AI_MODE: ${AI_MODE:-cloud}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      DEV_SEED_USERS: ${DEV_SEED_USERS:-false}
+      CELERY_ENABLED: ${CELERY_ENABLED:-true}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
       LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-google/gemini-2.5-flash-lite}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://127.0.0.1:8080}
+      DAN_SSO_ENABLED: ${DAN_SSO_ENABLED:-false}
     ports:
       - "8080:8080"
     volumes:
       - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
 
   worker:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.worker
       args:
         INSTALL_LOCAL_EMBEDDINGS: "false"
     container_name: mn_legal_worker
     restart: unless-stopped
-    command: ["celery", "-A", "tasks.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    command: ["celery", "-A", "workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
     depends_on:
       db:
         condition: service_healthy
@@ -89,9 +102,16 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+      AI_MODE: ${AI_MODE:-cloud}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      DEV_SEED_USERS: ${DEV_SEED_USERS:-false}
+      CELERY_ENABLED: ${CELERY_ENABLED:-true}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
       LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-google/gemini-2.5-flash-lite}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://127.0.0.1:8080}
+      DAN_SSO_ENABLED: ${DAN_SSO_ENABLED:-false}
     volumes:
       - ./data:/app/data
 

@@ -6,21 +6,27 @@ import asyncio
 import base64
 import inspect
 import os
+import sys
 import threading
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 
-from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
-from ai.kg_analyzer import KnowledgeGraphAnalyzer
-from ai.reranker import CandidateReranker
-from ai.zzs_generator import ZZSCompanionGenerator
-from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text
-from llm_overlap_auditor import LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result
-from mn_legal_overlap_mvp import (
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url  # noqa: E402
+from ai.kg_analyzer import KnowledgeGraphAnalyzer  # noqa: E402
+from ai.reranker import CandidateReranker  # noqa: E402
+from ai.zzs_generator import ZZSCompanionGenerator  # noqa: E402
+from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text  # noqa: E402
+from llm_overlap_auditor import LegislativeOverlapAuditor, heuristic_audit, sanitize_llm_result  # noqa: E402
+from mn_legal_overlap_mvp import (  # noqa: E402
     AdaptiveEmbeddingProvider,
     CandidateOverlap,
     MongolianLegalParser,
@@ -30,7 +36,7 @@ from mn_legal_overlap_mvp import (
     create_legal_store,
     lexical_jaccard,
 )
-from workers.celery_app import celery_app
+from workers.celery_app import celery_app  # noqa: E402
 
 
 def format_progress_message(progress: int, total: int, completed: bool = False) -> str:
@@ -708,7 +714,16 @@ class AuditJobManager:
             )
 
             use_llm = bool(payload.get("use_llm", False))
-            raw_findings = [self._audit_candidate_sync(cand, use_llm=use_llm) for cand in filtered_candidates]
+            if use_llm:
+                raw_findings = asyncio.run(
+                    self.auditor.audit_candidates(
+                        filtered_candidates,
+                        use_llm=True,
+                        max_concurrency=int(payload.get("max_concurrency", 5)),
+                    )
+                )
+            else:
+                raw_findings = [self._audit_candidate_sync(cand, use_llm=False) for cand in filtered_candidates]
             warnings: list[str] = []
             if use_llm:
                 gaps_out, gap_warns = asyncio.run(self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor))
@@ -939,6 +954,17 @@ def run_draft_audit_job(self: Any, job_id: str, payload: dict[str, Any]) -> dict
     try:
         manager = AuditJobManager(job_store=store, legal_store=store)
         return manager.run_job_sync(job_id=job_id, payload=payload)
+    except Exception as exc:
+        try:
+            store.update_job(
+                job_id,
+                status="failed",
+                error_text=str(exc),
+                message=f"Аудит амжилтгүй боллоо: {exc}",
+            )
+        except Exception:
+            pass
+        raise
     finally:
         if hasattr(store, "close"):
             store.close()

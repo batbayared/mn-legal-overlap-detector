@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -738,3 +739,47 @@ async def test_gap_detector_and_zzs_async_llm_paths():
     assert bundle["engine"] == "llm"
     assert len(bundle["proposals"]) >= 1
     assert "Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлэх" in bundle["proposals"][0]["redraft_proposal"]
+
+
+def test_kg_analyzer_scales_fast_on_large_active_graph() -> None:
+    parser = MongolianLegalParser()
+    draft_parsed = parser.parse(
+        "1 дүгээр зүйл. Зорилт\n"
+        "1.1. Байгаль орчин, уур амьсгалын өөрчлөлтийн яам нь байгаль орчны үнэлгээ, тусгай зөвшөөрлийн хяналтыг хэрэгжүүлнэ.",
+        "Байгаль орчны хяналтын туршилтын хуулийн төсөл",
+    )
+    active_graph: list[dict[str, Any]] = []
+    for idx in range(750):
+        title = f"Салбарын зохицуулалт {idx} тухай хууль"
+        provisions = [
+            {
+                "id": f"p-{idx}-{j}",
+                "provision_code": f"{j + 1}.1",
+                "article_number": str(j + 1),
+                "article_title": "Төрийн байгууллагын бүрэн эрх",
+                "raw_text": (
+                    f"{j + 1}.1. Засгийн газар болон Сангийн яам нь энэ хуулийн хэрэгжилтийг хангана."
+                    if idx % 5 != 0
+                    else f"{j + 1}.1. Байгаль орчин, уур амьсгалын өөрчлөлтийн яам нь байгаль орчны хяналтыг хэрэгжүүлнэ."
+                ),
+            }
+            for j in range(10)
+        ]
+        active_graph.append(
+            {
+                "id": f"act-{idx}",
+                "title": title,
+                "source_url": f"https://legalinfo.mn/mn/detail?lawId={10000 + idx}",
+                "provisions": provisions,
+                "entities": [],
+                "edges": [],
+                "definitions": [],
+            }
+        )
+
+    analyzer = KnowledgeGraphAnalyzer()
+    t0 = time.perf_counter()
+    insights = analyzer.analyze(draft_parsed, active_graph, [])
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0, f"KG analyze took too long on 750 acts (7500 provs): {elapsed:.2f}s"
+    assert len(insights) >= 1

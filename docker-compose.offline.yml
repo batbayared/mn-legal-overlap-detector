@@ -1,0 +1,46 @@
+# Air-gapped / zero-egress override layered on docker-compose.prod.yml:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.offline.yml --profile onprem up -d
+
+services:
+  api:
+    build:
+      args:
+        INSTALL_LOCAL_EMBEDDINGS: "true"
+    environment:
+      AI_MODE: onprem
+      EMBEDDING_PROVIDER: local
+      LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-/models/bge-m3}
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      ONPREM_LLM_BASE_URL: ${ONPREM_LLM_BASE_URL:-http://ollama:11434/v1}
+      ONPREM_LLM_MODEL: ${ONPREM_LLM_MODEL:-qwen2.5:32b-instruct}
+      OPENROUTER_API_KEY: ""
+      DAN_SSO_ENABLED: "false"
+      SENTRY_DSN: ""
+    volumes:
+      - app_prod_data:/app/data
+      - ./offline-models:/models:ro
+
+  worker:
+    build:
+      args:
+        INSTALL_LOCAL_EMBEDDINGS: "true"
+    environment:
+      AI_MODE: onprem
+      EMBEDDING_PROVIDER: local
+      LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-/models/bge-m3}
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      ONPREM_LLM_BASE_URL: ${ONPREM_LLM_BASE_URL:-http://ollama:11434/v1}
+      ONPREM_LLM_MODEL: ${ONPREM_LLM_MODEL:-qwen2.5:32b-instruct}
+      OPENROUTER_API_KEY: ""
+      DAN_SSO_ENABLED: "false"
+      SENTRY_DSN: ""
+    volumes:
+      - app_prod_data:/app/data
+      - ./offline-models:/models:ro
+
+networks:
+  backend:
+    driver: bridge
+    internal: true
