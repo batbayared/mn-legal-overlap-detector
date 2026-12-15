@@ -617,27 +617,96 @@ class LegalGapDetector:
                     auditor.record_warning(msg)
             return (result_dicts, warnings)
 
+        use_two_tier = bool(getattr(auditor, "use_two_tier", True)) if auditor is not None else True
+        ai_mode = str(getattr(auditor, "ai_mode", "cloud") or "cloud")
+        primary_model = (
+            getattr(auditor, "model", None)
+            or os.getenv("LLM_MODEL")
+            or "openai/gpt-5.4"
+        )
         fast_model = (
             getattr(auditor, "fast_model", None)
             or os.getenv("LLM_FAST_MODEL")
-            or getattr(auditor, "model", None)
+            or primary_model
             or "google/gemini-2.5-flash-lite"
         )
+        use_fast = use_two_tier and ai_mode == "cloud" and bool(fast_model)
+        selected_model = str(fast_model if use_fast else primary_model)
+        usage_tier = "tier1" if use_fast else "tier2"
         fallback_model = getattr(auditor, "fallback_model", None) or ""
-        candidate_models: list[str] = [fast_model]
-        if fallback_model and fallback_model not in candidate_models and getattr(auditor, "ai_mode", "cloud") == "cloud":
+        candidate_models: list[str] = [selected_model]
+        if fallback_model and fallback_model not in candidate_models and ai_mode == "cloud":
             candidate_models.append(fallback_model)
-        provisions_text = "\n".join(
-            f"[{p.provision_code}] {p.raw_text}" for p in parsed.provisions[:20] if p.raw_text.strip()
-        )[:3200]
+
+        all_provs = [p for p in parsed.provisions if p.raw_text.strip()]
+        referenced_articles: set[str] = set()
+        for item in result_dicts:
+            blob = f"{item.get('title', '')} {item.get('description', '')} {item.get('verbatim_source_text', '')}"
+            for m in re.finditer(r"\b(\d+)(?:\.\d+)*\b", blob):
+                referenced_articles.add(m.group(1))
+
+        context_keywords = (
+            "журам",
+            "дүрэм",
+            "аргачлал",
+            "батална",
+            "бүрэн эрх",
+            "хариуцлага",
+            "дагаж мөрдөнө",
+            "дагалдах",
+            "нэмэлт, өөрчлөлт",
+            "шилжилт",
+        )
+        cross_ref_art_re = (
+            re.compile(
+                r"\b(?:" + "|".join(re.escape(a) for a in sorted(referenced_articles)) + r")\s*(?:дугаар|дүгээр|-р)\s+зүйл",
+                re.IGNORECASE,
+            )
+            if referenced_articles
+            else None
+        )
+        important_indices: set[int] = set(range(min(10, len(all_provs))))
+        if len(all_provs) > 10:
+            important_indices.update(range(max(0, len(all_provs) - 10), len(all_provs)))
+        for idx_p, prov in enumerate(all_provs):
+            low_t = prov.raw_text.lower()
+            art_num = (prov.article_number or prov.provision_code.split(".")[0]).strip()
+            if any(kw in low_t for kw in context_keywords):
+                important_indices.add(idx_p)
+            elif art_num and art_num in referenced_articles:
+                important_indices.add(idx_p)
+            elif cross_ref_art_re is not None and cross_ref_art_re.search(prov.raw_text):
+                important_indices.add(idx_p)
+
+        lines_buf: list[str] = []
+        total_len = 0
+        for idx_p in sorted(important_indices):
+            prov = all_provs[idx_p]
+            line = f"[{prov.provision_code}] {prov.raw_text.strip()}"
+            if total_len + len(line) + 1 > 12000:
+                if not lines_buf:
+                    lines_buf.append(line[:12000])
+                break
+            lines_buf.append(line)
+            total_len += len(line) + 1
+        provisions_text = "\n".join(lines_buf)
         if not provisions_text and full_text:
-            provisions_text = full_text[:3200]
+            provisions_text = full_text[:12000]
 
         system_prompt = (
             "Та бол Монгол Улсын УИХ-ын Тамгын газрын хуулийн төслийн бүтцийн шинжээч юм. "
-            "Өгөгдсөн хуулийн төслийн эх баримтад тулгуурлан урьдчилсан цоорхой (gap) жагсаалтыг "
+            "Өгөгдсөн хуулийн төслийн бүх холбогдох зүйл заалтад тулгуурлан урьдчилсан цоорхой (gap) жагсаалтыг "
             "шалгаж, ХТтХ 16.3, 28.3, 28.8.6, 29, 30 дугаар зүйлд нийцүүлэн тайлбар ба зөвлөмжийг "
-            "оновчтой тодотгоно уу. Зөвхөн JSON объект буцаана уу: "
+            "оновчтой тодотгоно уу.\n"
+            "Шалгах хатуу дүрэм:\n"
+            "- Төслийн БҮХ зүйлийг уялдуулж шалга: хэрэв нэг зүйлд (ж.нь 12.1.2) дурдсан дүрэм, журам, аргачлалыг "
+            "батлах эрх хэмжээг өөр зүйлд (ж.нь 8.1.1-д «Засгийн газар / сайд / төрийн захиргааны төв байгууллага "
+            "... дүрмийг батална» г.м.) аль хэдийн тодорхой олгосон бол MISSING_RULEMAKING_AUTHORITY дээр "
+            '"is_valid": false гэж хас.\n'
+            "- Харин шинэ зөвшөөрөл, хураамж, хариуцлага тогтоох эсхүл өөр хүчин төгөлдөр хуультай шууд холбогдох "
+            "атлаа уг хуулийн төсөлд дагалдах нэмэлт, өөрчлөлтийн зүйл огт байхгүй бол "
+            'MISSING_COMPANION_AMENDMENT-ийг "is_valid": true гэж үлдээ.\n'
+            "- Зөвхөн JSON объект буцаана уу: "
             '{"gaps": [{"gap_type": "...", "is_valid": true, "severity": "HIGH|MEDIUM|LOW", '
             '"title": "...", "description": "...", "recommendation": "..."}]}'
         )
@@ -649,7 +718,7 @@ class LegalGapDetector:
         )
 
         last_exc: Optional[Exception] = None
-        last_model = fast_model
+        last_model = selected_model
         for try_model in candidate_models:
             last_model = try_model
             try:
@@ -667,7 +736,7 @@ class LegalGapDetector:
                     timeout=90.0,
                 )
                 if hasattr(auditor, "record_usage"):
-                    auditor.record_usage(resp, tier="tier1")
+                    auditor.record_usage(resp, tier=usage_tier)
                 raw_content = resp.choices[0].message.content or "{}"
                 cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE)
                 payload = json.loads(cleaned_json)

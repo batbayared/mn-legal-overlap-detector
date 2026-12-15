@@ -123,10 +123,13 @@
             </div>
             <select id="llm-model-select" class="select-input">
               <option value="auto">Серверийн үндсэн загвар (Auto)</option>
-              <option value="anthropic/claude-sonnet-4.6">Claude Sonnet 4.6 (Хамгийн өндөр хууль зүйн чанар)</option>
-              <option value="openai/gpt-5.4">OpenAI GPT-5.4 (Гүн дүн шинжилгээ)</option>
-              <option value="google/gemini-3.1-pro-preview">Gemini 3.1 Pro (Урт контекст / системчилэл)</option>
-              <option value="qwen/qwen3-235b-a22b-2507">Qwen3 235B A22B (Хамгийн хямд шилдэг Open-Weights)</option>
+              <option value="anthropic/claude-opus-5.5">Claude Opus 5.5 (Хамгийн өндөр хууль зүйн чанар)</option>
+              <option value="google/gemini-4-carbon">Gemini 4 Carbon (Дээд түвшний системчилэл / 1M контекст)</option>
+              <option value="openai/gpt-6.2-sol">OpenAI GPT-6.2 Sol (Шинэ үеийн өндөр чадвар, хурд)</option>
+              <option value="qwen/qwen3.8-2.4t-a95b">Qwen 3.8 2.4T A95B (Шилдэг том MoE)</option>
+              <option value="deepseek/deepseek-v4-pro">DeepSeek V4 Pro (Өндөр чадвар + хэмнэлттэй)</option>
+              <option value="openai/gpt-5.4">OpenAI GPT-5.4 (Өмнөх жишиг)</option>
+              <option value="qwen/qwen3-235b-a22b-2507">Qwen3 235B A22B (Дотоод GPU / Open-Weights)</option>
               <option value="two-tier-default">2-шатлалт хэмнэлттэй (Gemini Flash-Lite → Qwen 2.5 72B)</option>
             </select>
           </div>
@@ -340,19 +343,31 @@
             <div class="field-label"><span>Харьцуулах загварууд</span></div>
             <div style="display:flex; flex-wrap:wrap; gap:12px; margin-top:4px;">
               <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
-                <input type="checkbox" class="model-compare-cb" value="anthropic/claude-sonnet-4.6" checked />
-                Claude Sonnet 4.6
+                <input type="checkbox" class="model-compare-cb" value="anthropic/claude-opus-5.5" checked />
+                Claude Opus 5.5
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                <input type="checkbox" class="model-compare-cb" value="google/gemini-4-carbon" checked />
+                Gemini 4 Carbon
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                <input type="checkbox" class="model-compare-cb" value="openai/gpt-6.2-sol" checked />
+                GPT-6.2 Sol
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                <input type="checkbox" class="model-compare-cb" value="qwen/qwen3.8-2.4t-a95b" checked />
+                Qwen 3.8 2.4T
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
+                <input type="checkbox" class="model-compare-cb" value="deepseek/deepseek-v4-pro" checked />
+                DeepSeek V4 Pro
               </label>
               <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
                 <input type="checkbox" class="model-compare-cb" value="openai/gpt-5.4" checked />
-                GPT-5.4
+                GPT-5.4 (Anchor)
               </label>
               <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
-                <input type="checkbox" class="model-compare-cb" value="google/gemini-3.1-pro-preview" checked />
-                Gemini 3.1 Pro
-              </label>
-              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">
-                <input type="checkbox" class="model-compare-cb" value="qwen/qwen3-235b-a22b-2507" checked />
+                <input type="checkbox" class="model-compare-cb" value="qwen/qwen3-235b-a22b-2507" />
                 Qwen3 235B
               </label>
               <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.86rem;">

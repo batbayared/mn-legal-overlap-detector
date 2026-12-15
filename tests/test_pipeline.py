@@ -838,7 +838,15 @@ def test_models_catalog_override_and_compare_models_endpoint(tmp_path: Path, mon
     r_models = client.get("/api/v1/models", headers=law_hdr)
     assert r_models.status_code == 200
     model_ids = {m["id"] for m in r_models.json()["models"]}
-    assert {"anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "google/gemini-3.1-pro-preview", "qwen/qwen3-235b-a22b-2507"} <= model_ids
+    assert {
+        "anthropic/claude-opus-5.5",
+        "google/gemini-4-carbon",
+        "openai/gpt-6.2-sol",
+        "qwen/qwen3.8-2.4t-a95b",
+        "deepseek/deepseek-v4-pro",
+        "openai/gpt-5.4",
+        "qwen/qwen3-235b-a22b-2507",
+    } <= model_ids
 
     # Seed active law and audit a draft with per-request llm_model override
     active_docx = _make_docx_bytes(
@@ -897,3 +905,227 @@ def test_models_catalog_override_and_compare_models_endpoint(tmp_path: Path, mon
     assert len(cmp_data["models"]) == 2
     assert cmp_data["consensus"]["unanimous_overlaps"] >= 1
     assert "openai/gpt-5.4" in called_models
+
+
+def test_boilerplate_filter_and_reranker_skip():
+    from ai.reranker import CandidateReranker
+    from llm_overlap_auditor import (
+        LegalAuditResult,
+        heuristic_audit,
+        is_standard_legislative_boilerplate,
+        sanitize_llm_result,
+    )
+    from mn_legal_overlap_mvp import CandidateOverlap
+
+    boilerplate_samples = [
+        "35.1.Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл гэмт хэргийн шинжгүй бол Төрийн албаны тухай хууль¹⁴-д заасан хариуцлага хүлээлгэнэ.",
+        "35.2.Энэ хуулийг зөрчсөн хүн, хуулийн этгээдэд үйлдлийн шинж чанараас хамааран Эрүүгийн хууль¹⁵, Зөрчлийн тухай хууль¹⁶-д заасан хариуцлага хүлээлгэнэ.",
+        "2.2.Монгол Улсын олон улсын гэрээнд энэ хуульд зааснаас өөрөөр заасан бол олон улсын гэрээний заалтыг дагаж мөрдөнө.",
+        "2.1.Нисгэгчгүй агаарын хөлгийн тухай хууль тогтоомж нь Монгол Улсын Үндсэн хууль, Иргэний нисэхийн тухай хууль¹, энэ хууль болон эдгээр хуультай нийцүүлэн гаргасан бусад актаас бүрдэнэ.",
+        "5.1.Энэ хуульд хэрэглэсэн дараах нэр томьёог доор дурдсан утгаар ойлгоно:",
+        "16.4.Энэ хуулийн 16.1 нь 28.3-т заасан тохиолдолд хамаарахгүй.",
+    ]
+    for sample in boilerplate_samples:
+        assert is_standard_legislative_boilerplate(sample) is True, sample
+
+    non_boilerplate_samples = [
+        "6.1.Улсын Их Хурал нисгэгчгүй агаарын хөлгийн үйл ажиллагааны эрх зүйн үндсийг тогтооно.",
+        "24.1.6.энэ хуулийн 14 дүгээр зүйлд заасны дагуу бүртгүүлээгүй хөлгөөр нислэг үйлдэх;",
+        "35.3.Энэ хуулийг зөрчсөн этгээдэд 500000 төгрөг торгох шийтгэл ногдуулна.",
+    ]
+    for sample in non_boilerplate_samples:
+        assert is_standard_legislative_boilerplate(sample) is False, sample
+
+    reranker = CandidateReranker(mode="hybrid_lexical")
+    bp_cand = CandidateOverlap(
+        draft_provision_id="d35",
+        draft_provision_code="35.1",
+        draft_article_title="35 дугаар зүйл. Хууль зөрчигчид хүлээлгэх хариуцлага",
+        draft_raw_text=boilerplate_samples[0],
+        draft_contextual_text=boilerplate_samples[0],
+        matched_provision_id="m13",
+        matched_act_id="a1",
+        matched_act_title="МОНГОЛ УЛСЫН ТӨРИЙН ОРДНЫ ТУХАЙ",
+        matched_provision_code="13.1",
+        matched_article_title="13 дугаар зүйл. Хариуцлага",
+        matched_raw_text="13.1.Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл нь гэмт хэргийн шинжгүй бол Төрийн албаны тухай хуульд заасан хариуцлага хүлээлгэнэ.",
+        matched_contextual_text="13.1.Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл нь гэмт хэргийн шинжгүй бол Төрийн албаны тухай хуульд заасан хариуцлага хүлээлгэнэ.",
+        cosine_similarity=0.91,
+        lexical_similarity=0.88,
+        combined_score=0.90,
+    )
+    assert reranker.score_hybrid_lexical(bp_cand) == 0.0
+    assert heuristic_audit(bp_cand).overlap_type == "NO_OVERLAP"
+    llm_over = LegalAuditResult(
+        overlap_type="EXACT_DUPLICATE",
+        severity="HIGH",
+        confidence=0.9,
+        violated_law_article="МОНГОЛ УЛСЫН ТӨРИЙН ОРДНЫ ТУХАЙ, 13.1",
+        legal_reasoning="dup",
+        suggested_draft_revision="bad",
+    )
+    assert sanitize_llm_result(llm_over, bp_cand).overlap_type == "NO_OVERLAP"
+
+    real_cand = CandidateOverlap(
+        draft_provision_id="d2",
+        draft_provision_code="5.1",
+        draft_article_title="5 дугаар зүйл. Зөвшөөрөл",
+        draft_raw_text="5.1.Тусгай зөвшөөрлийн өргөдлийг ажлын 2 өдөрт шийдвэрлэнэ.",
+        draft_contextual_text="5.1.Тусгай зөвшөөрлийн өргөдлийг ажлын 2 өдөрт шийдвэрлэнэ.",
+        matched_provision_id="m2",
+        matched_act_id="a2",
+        matched_act_title="ЗӨВШӨӨРӨЛ, МЭДЭГДЛИЙН ТУХАЙ",
+        matched_provision_code="5.2",
+        matched_article_title="5 дугаар зүйл. Зөвшөөрлийн хугацаа",
+        matched_raw_text="5.2.Тусгай зөвшөөрлийн өргөдлийг ажлын 10 өдөрт шийдвэрлэнэ.",
+        matched_contextual_text="5.2.Тусгай зөвшөөрлийн өргөдлийг ажлын 10 өдөрт шийдвэрлэнэ.",
+        cosine_similarity=0.84,
+        lexical_similarity=0.65,
+        combined_score=0.79,
+    )
+    assert reranker.score_hybrid_lexical(real_cand) > 0.45
+
+
+@pytest.mark.asyncio
+async def test_gap_detector_uses_primary_model_when_single_tier_and_full_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from ai.gap_detector import LegalGapDetector
+    from llm_overlap_auditor import LegislativeOverlapAuditor
+    from mn_legal_overlap_mvp import ParsedActResult, ParsedProvision
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    provs: list[ParsedProvision] = []
+    for idx in range(1, 25):
+        code = f"{idx}.1"
+        txt = f"{code}. Энгийн зохицуулалтын заалт дугаар {idx}."
+        if idx == 8:
+            code = "8.1.1"
+            txt = "8.1.1. Иргэний нисэхийн асуудал эрхэлсэн Засгийн газрын гишүүн энэ хуулийн 12 дугаар зүйлд заасан дүрэм, журмыг батална."
+        elif idx == 12:
+            code = "12.1.2"
+            txt = "12.1.2. тусгай ангиллын нислэгийн эрсдэлийн үнэлгээний аргачлалыг журмаар тогтооно."
+        provs.append(
+            ParsedProvision(
+                id=f"p{idx}",
+                provision_code=code,
+                hierarchy_level="clause",
+                chapter_title="",
+                article_number=str(idx),
+                article_title="",
+                paragraph_number="1",
+                raw_text=txt,
+                contextual_text=txt,
+            )
+        )
+    parsed = ParsedActResult(title="Нисгэгчгүй агаарын хөлгийн тухай хууль", provisions=provs, definitions=[])
+
+    auditor = LegislativeOverlapAuditor(
+        api_key="",
+        model="openai/gpt-6.2-sol",
+        fast_model="google/gemini-2.5-flash-lite",
+        use_two_tier=False,
+        ai_mode="cloud",
+    )
+    seen_models: list[str] = []
+    seen_prompts: list[str] = []
+
+    async def fake_create(**kwargs):
+        seen_models.append(str(kwargs["model"]))
+        seen_prompts.append(str(kwargs["messages"][1]["content"]))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"gaps": []}'))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
+        )
+
+    auditor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))  # type: ignore[assignment]
+    detector = LegalGapDetector()
+    _gaps, warnings = await detector.analyze_with_llm(parsed, auditor=auditor, full_text="\n".join(p.raw_text for p in provs))
+    assert warnings == []
+    assert seen_models == ["openai/gpt-6.2-sol"]
+    assert "[8.1.1]" in seen_prompts[0]
+    assert "[12.1.2]" in seen_prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_zzs_annex_formatting_and_concise_target_preservation(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from ai.zzs_generator import ZZSCompanionGenerator, format_provision_accusative
+    from llm_overlap_auditor import LegislativeOverlapAuditor
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    assert format_provision_accusative("annex.5.10") == "Төслийн Хавсралтын 5.10 дахь заалтыг"
+    assert format_provision_accusative("annex.11.166") == "Төслийн Хавсралтын 11.166 дахь заалтыг"
+
+    auditor = LegislativeOverlapAuditor(
+        api_key="",
+        model="openai/gpt-6.2-sol",
+        use_two_tier=False,
+        ai_mode="cloud",
+    )
+
+    async def fake_create(**kwargs):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            '{"proposals": [{"index": 0, '
+                            '"provision_reference": "Төслийн 29.13 дугаар зүйл — Маш урт тайлбартай өгүүлбэр (Зөрчил давхардал)", '
+                            '"redraft_proposal": "Төслийн 29.13-ыг Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлэн найруулсугай.", '
+                            '"rationale": "ХТтХ 29, 30 дугаар зүйл."}]}'
+                        )
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=80, completion_tokens=30),
+        )
+
+    auditor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))  # type: ignore[assignment]
+    gen = ZZSCompanionGenerator()
+    bundle, warnings = await gen.generate_with_llm(
+        draft_title="НАХТХ төсөл",
+        findings=[
+            {
+                "draft_provision_code": "29.13",
+                "draft_raw_text": "29.13. Нислэгийн коридор тогтооно.",
+                "matched_act_title": "ЗӨВШӨӨРӨЛ, МЭДЭГДЛИЙН ТУХАЙ /Шинэчилсэн найруулга/",
+                "matched_provision_code": "annex.5.10",
+                "matched_raw_text": "5.10. иргэний агаарын хөлгөөр нислэгийн үйл ажиллагаа эрхлэх",
+                "overlap_type": "MANDATE_OVERLAP",
+                "severity": "HIGH",
+                "legal_reasoning": "Чиг үүрэг давхардсан.",
+                "suggested_draft_revision": "29.13. Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлнэ.",
+                "matched_source_url": "https://legalinfo.mn/mn/detail?lawId=16532629445571",
+            }
+        ],
+        gap_findings=[],
+        kg_insights=[],
+        auditor=auditor,
+        use_llm=True,
+    )
+    assert warnings == []
+    assert bundle["proposals"][0]["target_article_code"] == "29.13"
+
+
+def test_health_endpoint_degraded_503_on_db_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from main import state as app_state
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'health_err.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    init_runtime()
+
+    def broken_stats():
+        raise RuntimeError("FATAL: the database system is in recovery mode")
+
+    monkeypatch.setattr(app_state.store, "stats", broken_stats)
+    client = TestClient(app)
+    resp = client.get("/health")
+    assert resp.status_code == 503
+    data = resp.json()
+    assert data["status"] == "degraded"
+    assert "recovery mode" in data["error"]

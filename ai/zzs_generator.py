@@ -23,11 +23,17 @@ _ANY_LAW_MENTION_RE = re.compile(
 )
 _STANDARD_BASIS_LAWS = (
     "хууль тогтоомжийн тухай хууль",
+    "монгол улсын үндсэн хууль",
     "монгол улсын их хурлын чуулганы хуралдааны дэгийн тухай хууль",
+    "зөвшөөрөл, мэдэгдлийн тухай хууль",
+    "иргэний хууль",
     "эрүүгийн хууль",
     "зөрчлийн тухай хууль",
     "төрийн албаны тухай хууль",
     "захиргааны ерөнхий хууль",
+    "захиргааны хэрэг шүүхэд хянан шийдвэрлэх тухай хууль",
+    "нийтийн мэдээллийн ил тод байдлын тухай хууль",
+    "улсын тэмдэгтийн хураамжийн тухай хууль",
 )
 
 ACTIONABLE_OVERLAP_TYPES = {
@@ -61,8 +67,19 @@ def _ordinal_dah(num_str: str) -> str:
 
 
 def format_provision_accusative(provision_code: str, prefix: str = "Төслийн") -> str:
-    """Format a provision code like '5.1' or '3.1.1' into parliamentary accusative phrasing."""
+    """Format a provision code like '5.1', '3.1.1', or 'annex.5.10' into parliamentary accusative phrasing."""
     cleaned = provision_code.strip().rstrip(".")
+    if not cleaned:
+        return f"{prefix} холбогдох зүйлийг"
+    low = cleaned.lower()
+    if low == "annex":
+        return f"{prefix} Хавсралтыг"
+    if low.startswith("annex."):
+        sub = cleaned.split(".", 1)[1].strip()
+        if not sub:
+            return f"{prefix} Хавсралтыг"
+        last = sub.split(".")[-1]
+        return f"{prefix} Хавсралтын {sub} {_ordinal_dah(last)} заалтыг"
     parts = [p for p in cleaned.split(".") if p]
     if not parts:
         return f"{prefix} холбогдох зүйлийг"
@@ -628,7 +645,11 @@ class ZZSCompanionGenerator:
             if isinstance(ins, dict):
                 context_parts.extend([str(x) for x in (ins.get("involved_laws") or [])])
                 context_parts.append(str(ins.get("verbatim_source_text") or ""))
-        allowed_context = " ".join(context_parts).lower()
+        allowed_context = re.sub(
+            r"/\s*шинэчилсэн\s+найруулга\s*/",
+            "",
+            " ".join(context_parts).lower(),
+        )
 
         fast_model = (
             getattr(auditor, "fast_model", None)
@@ -649,6 +670,8 @@ class ZZSCompanionGenerator:
             "хуулийн томьёоллыг найруулна уу.\n"
             "Хатуу дүрэм:\n"
             "- Зөвхөн өгөгдсөн хуулийн нэрс ба ХТтХ 29-30-ийг ашигла; өөр хуулийн нэр бүү зохио.\n"
+            '- "provision_reference" талбарт ЗӨВХӨН товч зүйл, хэсэг, заалтын дугаар '
+            '(жишээ нь: "6.1", "29.13", "Хавсралт 5.10") бичнэ үү; урт тайлбар эсвэл хуулийн нэр бүү бич.\n'
             "- Томьёолол болон үндэслэлийг товч, хууль зүйн оновчтой найруулгаар бичнэ үү.\n"
             "- Зөвхөн JSON объект буцаа: "
             '{"proposals": [{"index": 0, "provision_reference": "...", "redraft_proposal": "...", "rationale": "..."}]}'
@@ -822,7 +845,7 @@ class ZZSCompanionGenerator:
                     merged["rationale"] = rationale
 
                 prov_ref = str(upd.get("provision_reference") or "").strip()
-                if prov_ref:
+                if prov_ref and len(prov_ref) <= 48 and "—" not in prov_ref and "(" not in prov_ref:
                     merged["target_article_code"] = prov_ref
                     merged["provision_reference"] = prov_ref
             enriched.append(merged)

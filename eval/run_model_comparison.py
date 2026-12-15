@@ -28,7 +28,7 @@ from llm_overlap_auditor import LegislativeOverlapAuditor  # noqa: E402
 from mn_legal_overlap_mvp import CandidateOverlap, ParsedActResult  # noqa: E402
 
 DEFAULT_NAHTKH_ACT_ID = "23629708-8c2e-4d67-bfc7-1ef76a174280"
-DEFAULT_MODELS: list[dict[str, Any]] = [
+DEFAULT_MODELS_V1: list[dict[str, Any]] = [
     {
         "label": "two-tier-baseline (Gemini 2.5 Flash-Lite -> Qwen 2.5 72B)",
         "model": "qwen/qwen-2.5-72b-instruct",
@@ -60,6 +60,50 @@ DEFAULT_MODELS: list[dict[str, Any]] = [
         "use_two_tier": False,
     },
 ]
+
+DEFAULT_MODELS_V2: list[dict[str, Any]] = [
+    {
+        "label": "openai/gpt-5.4",
+        "model": "openai/gpt-5.4",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+    {
+        "label": "anthropic/claude-opus-5.5",
+        "model": "anthropic/claude-opus-5.5",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+    {
+        "label": "google/gemini-4-carbon",
+        "model": "google/gemini-4-carbon",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+    {
+        "label": "openai/gpt-6.2-sol",
+        "model": "openai/gpt-6.2-sol",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+    {
+        "label": "qwen/qwen3.8-2.4t-a95b",
+        "model": "qwen/qwen3.8-2.4t-a95b",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+    {
+        "label": "deepseek/deepseek-v4-pro",
+        "model": "deepseek/deepseek-v4-pro",
+        "fast_model": None,
+        "use_two_tier": False,
+    },
+]
+
+PROFILE_MODELS: dict[str, list[dict[str, Any]]] = {
+    "v1": DEFAULT_MODELS_V1,
+    "v2": DEFAULT_MODELS_V2,
+}
 
 
 def _fetch_openrouter_pricing_and_balance(api_key: str) -> tuple[dict[str, dict[str, float]], float]:
@@ -97,6 +141,7 @@ async def _run_comparison(
     top_k: int,
     max_budget_usd: float,
     output_path: Path,
+    profile: str = "v2",
 ) -> dict[str, Any]:
     load_dotenv(ROOT / ".env", override=False)
     api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
@@ -140,7 +185,9 @@ async def _run_comparison(
     cumulative_spend = 0.0
     model_runs: list[dict[str, Any]] = []
 
-    for spec in DEFAULT_MODELS:
+    models_to_run = PROFILE_MODELS.get(profile, DEFAULT_MODELS_V2)
+
+    for spec in models_to_run:
         if cumulative_spend >= max_budget_usd:
             print(f"Stopping before {spec['label']}: budget cap ${max_budget_usd:.2f} reached.", flush=True)
             break
@@ -154,43 +201,68 @@ async def _run_comparison(
         bal_before = _fetch_openrouter_remaining(api_key)
         t0 = time.perf_counter()
 
-        auditor = LegislativeOverlapAuditor(
-            api_key=api_key,
-            model=model_id,
-            fast_model=fast_m,
-            use_two_tier=use_two,
-            ai_mode="cloud",
-        )
-        raw_findings = await auditor.audit_candidates(
-            cast(list[CandidateOverlap], frozen_candidates),
-            use_llm=True,
-            max_concurrency=5,
-        )
-        warnings: list[str] = []
-        for f in raw_findings:
-            w = f.get("audit_warning")
-            if w and w not in warnings:
-                warnings.append(str(w))
+        try:
+            auditor = LegislativeOverlapAuditor(
+                api_key=api_key,
+                model=model_id,
+                fast_model=fast_m,
+                use_two_tier=use_two,
+                ai_mode="cloud",
+            )
+            raw_findings = await auditor.audit_candidates(
+                cast(list[CandidateOverlap], frozen_candidates),
+                use_llm=True,
+                max_concurrency=5,
+            )
+            warnings: list[str] = []
+            for f in raw_findings:
+                w = f.get("audit_warning")
+                if w and w not in warnings:
+                    warnings.append(str(w))
 
-        active_findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
-        gaps_dicts, gap_w = await gap_detector.analyze_with_llm(parsed, auditor=auditor, full_text=full_text)
-        for w in gap_w:
-            if w not in warnings:
-                warnings.append(w)
+            active_findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
+            gaps_dicts, gap_w = await gap_detector.analyze_with_llm(parsed, auditor=auditor, full_text=full_text)
+            for w in gap_w:
+                if w not in warnings:
+                    warnings.append(w)
 
-        kg_insights = await asyncio.to_thread(kg_analyzer.analyze, parsed, active_graph, active_findings)
-        kg_dicts = [asdict(k) for k in kg_insights]
-        zzs_bundle, zzs_w = await zzs_generator.generate_with_llm(
-            parsed.title,
-            active_findings,
-            gaps_dicts,
-            kg_dicts,
-            auditor=auditor,
-            use_llm=True,
-        )
-        for w in zzs_w:
-            if w not in warnings:
-                warnings.append(w)
+            kg_insights = await asyncio.to_thread(kg_analyzer.analyze, parsed, active_graph, active_findings)
+            kg_dicts = [asdict(k) for k in kg_insights]
+            zzs_bundle, zzs_w = await zzs_generator.generate_with_llm(
+                parsed.title,
+                active_findings,
+                gaps_dicts,
+                kg_dicts,
+                auditor=auditor,
+                use_llm=True,
+            )
+            for w in zzs_w:
+                if w not in warnings:
+                    warnings.append(w)
+        except Exception as exc:
+            elapsed_s = round(time.perf_counter() - t0, 2)
+            await asyncio.sleep(1.0)
+            bal_after = _fetch_openrouter_remaining(api_key)
+            real_delta = round(max(0.0, bal_before - bal_after), 5)
+            cumulative_spend = round(cumulative_spend + real_delta, 5)
+            print(f"    FAILED in {elapsed_s}s: {exc} (cost=${real_delta:.5f})", flush=True)
+            model_runs.append(
+                {
+                    "label": label,
+                    "model": model_id,
+                    "use_two_tier": use_two,
+                    "elapsed_s": elapsed_s,
+                    "real_openrouter_cost_usd": real_delta,
+                    "error": str(exc),
+                    "total_findings": 0,
+                    "gaps_detected": 0,
+                    "zzs_proposals_count": 0,
+                    "warnings_count": 1,
+                    "warnings": [str(exc)],
+                    "verdicts": [],
+                }
+            )
+            continue
 
         elapsed_s = round(time.perf_counter() - t0, 2)
         await asyncio.sleep(1.0)
@@ -266,7 +338,8 @@ async def _run_comparison(
     for c in frozen_candidates:
         all_pair_keys.append((c.draft_provision_code, c.matched_act_title, c.matched_provision_code))
 
-    for run in model_runs:
+    valid_runs = [r for r in model_runs if not r.get("error") and r.get("verdicts")]
+    for run in valid_runs:
         m_map: dict[tuple[str, str, str], dict[str, Any]] = {}
         for v in run["verdicts"]:
             key = (str(v["draft_provision_code"]), str(v["matched_act_title"]), str(v["matched_provision_code"]))
@@ -274,7 +347,7 @@ async def _run_comparison(
         verdicts_by_model_and_pair[run["label"]] = m_map
 
     pairwise_agreement: dict[str, dict[str, dict[str, float]]] = {}
-    labels = [r["label"] for r in model_runs]
+    labels = [r["label"] for r in valid_runs]
     for a in labels:
         pairwise_agreement[a] = {}
         for b in labels:
@@ -354,9 +427,15 @@ def main() -> int:
     parser.add_argument("--max-candidates", type=int, default=30)
     parser.add_argument("--threshold", type=float, default=0.62)
     parser.add_argument("--top-k", type=int, default=2)
-    parser.add_argument("--max-budget-usd", type=float, default=3.0)
-    parser.add_argument("--output", default=str(ROOT / "eval" / "nahtkh_model_comparison.json"))
+    parser.add_argument("--max-budget-usd", type=float, default=5.0)
+    parser.add_argument("--profile", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
+
+    out_path = Path(
+        args.output
+        or (ROOT / "eval" / ("nahtkh_model_comparison_v2.json" if args.profile == "v2" else "nahtkh_model_comparison.json"))
+    )
 
     rep = asyncio.run(
         _run_comparison(
@@ -365,10 +444,11 @@ def main() -> int:
             threshold=args.threshold,
             top_k=args.top_k,
             max_budget_usd=args.max_budget_usd,
-            output_path=Path(args.output),
+            output_path=out_path,
+            profile=args.profile,
         )
     )
-    print(f"\nSaved full comparison report to {args.output} (total real spend=${rep['total_real_spend_usd']:.5f} USD)")
+    print(f"\nSaved full comparison report to {out_path} (total real spend=${rep['total_real_spend_usd']:.5f} USD)")
     return 0
 
 

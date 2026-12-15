@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import secrets
 import socket
@@ -134,23 +135,38 @@ CURATED_MODELS_CATALOG: list[dict[str, Any]] = [
         "tier": "default",
     },
     {
-        "id": "anthropic/claude-sonnet-4.6",
-        "label": "Claude Sonnet 4.6 (Хамгийн өндөр хууль зүйн чанар)",
+        "id": "anthropic/claude-opus-5.5",
+        "label": "Claude Opus 5.5 (Хамгийн өндөр хууль зүйн чанар)",
+        "tier": "frontier",
+    },
+    {
+        "id": "google/gemini-4-carbon",
+        "label": "Gemini 4 Carbon (Дээд түвшний системчилэл / 1M контекст)",
+        "tier": "frontier",
+    },
+    {
+        "id": "openai/gpt-6.2-sol",
+        "label": "OpenAI GPT-6.2 Sol (Шинэ үеийн өндөр чадвар, хурд)",
+        "tier": "frontier",
+    },
+    {
+        "id": "qwen/qwen3.8-2.4t-a95b",
+        "label": "Qwen 3.8 2.4T A95B (Шилдэг том MoE)",
+        "tier": "frontier",
+    },
+    {
+        "id": "deepseek/deepseek-v4-pro",
+        "label": "DeepSeek V4 Pro (Өндөр чадвар + хэмнэлттэй)",
         "tier": "frontier",
     },
     {
         "id": "openai/gpt-5.4",
-        "label": "OpenAI GPT-5.4 (Гүн дүн шинжилгээ)",
-        "tier": "frontier",
-    },
-    {
-        "id": "google/gemini-3.1-pro-preview",
-        "label": "Gemini 3.1 Pro (Урт контекст / системчилэл)",
+        "label": "OpenAI GPT-5.4 (Өмнөх жишиг)",
         "tier": "frontier",
     },
     {
         "id": "qwen/qwen3-235b-a22b-2507",
-        "label": "Qwen3 235B A22B (Хамгийн хямд шилдэг Open-Weights)",
+        "label": "Qwen3 235B A22B (Дотоод GPU / Open-Weights)",
         "tier": "open_weights",
     },
     {
@@ -177,10 +193,12 @@ class TextAuditRequest(BaseModel):
 class ModelCompareRequest(BaseModel):
     models: list[str] = Field(
         default_factory=lambda: [
-            "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-opus-5.5",
+            "google/gemini-4-carbon",
+            "openai/gpt-6.2-sol",
+            "qwen/qwen3.8-2.4t-a95b",
+            "deepseek/deepseek-v4-pro",
             "openai/gpt-5.4",
-            "google/gemini-3.1-pro-preview",
-            "qwen/qwen3-235b-a22b-2507",
         ]
     )
     max_candidates: int = Field(default=30, ge=1, le=50)
@@ -270,7 +288,18 @@ def init_runtime() -> None:
         zzs_generator=state.zzs_generator,
     )
     state.auth_manager = get_auth_manager()
-    state.auth_manager.seed_dev_users()
+    for attempt in range(3):
+        try:
+            state.auth_manager.seed_dev_users()
+            break
+        except Exception as exc:
+            if attempt < 2:
+                logging.getLogger(__name__).warning(
+                    "seed_dev_users transient failure (attempt %d/3): %s", attempt + 1, exc
+                )
+                time.sleep(0.5)
+            else:
+                logging.getLogger(__name__).warning("seed_dev_users skipped after retries: %s", exc)
     state.dan_adapter = DANSSOAdapter()
     state.audit_logger = AuditLogger(store=state.store)
     state.telemetry = TelemetryManager()
@@ -781,10 +810,25 @@ async def _run_audit_pipeline(
     return report
 
 
-@app.get("/health")
-async def health() -> dict[str, Any]:
+@app.get("/health", response_model=None)
+async def health() -> dict[str, Any] | JSONResponse:
     _ensure_ready()
-    db_stats = await asyncio.to_thread(state.store.stats)
+    try:
+        db_stats = await asyncio.to_thread(state.store.stats)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Health check database stats failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "version": "2.0.0",
+                "backend": state.store.backend_name,
+                "ai_mode": state.runtime_config.ai_mode,
+                "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
+                "llm_model": state.auditor.model,
+                "error": str(exc),
+            },
+        )
     return {
         "status": "ok",
         "version": "2.0.0",

@@ -3,6 +3,7 @@ services:
     image: pgvector/pgvector:pg16
     container_name: mn_legal_pgvector
     restart: unless-stopped
+    shm_size: 1gb
     command:
       - postgres
       - -c

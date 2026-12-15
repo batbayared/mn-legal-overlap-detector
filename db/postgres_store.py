@@ -36,6 +36,21 @@ class CandidateOverlapWithSource(CandidateOverlap):
     matched_source_url: Optional[str] = None
 
 
+def _natural_provision_sort_key(row: dict[str, Any]) -> tuple[int, tuple[tuple[int, int, str], ...], str]:
+    """Sort key putting regular numbered articles before annexes in numeric order (2 before 10)."""
+    code = str(row.get("provision_code") or "").strip()
+    is_annex = 1 if code.lower().startswith("annex") else 0
+    parts: list[tuple[int, int, str]] = []
+    for seg in code.split("."):
+        seg_s = seg.strip()
+        m = re.match(r"^(\d+)(.*)$", seg_s)
+        if m:
+            parts.append((0, int(m.group(1)), m.group(2).lower()))
+        else:
+            parts.append((1, 0, seg_s.lower()))
+    return (is_annex, tuple(parts), code)
+
+
 def _normalize_sqlalchemy_url(dsn: str) -> str:
     cleaned = dsn.strip()
     if cleaned.startswith("postgres://"):
@@ -128,6 +143,7 @@ class PostgresLegalStore:
                         min_size=2,
                         max_size=20,
                         open=True,
+                        check=ConnectionPool.check_connection,
                         kwargs={},
                         configure=self._configure_connection,
                     )
@@ -1271,6 +1287,7 @@ class PostgresLegalStore:
             rows = _rows_to_dicts(cur)
             if not rows:
                 return ([], None, [])
+            rows.sort(key=_natural_provision_sort_key)
 
             provisions: list[ParsedProvision] = []
             vecs: list[np.ndarray] = []

@@ -11,6 +11,7 @@ from llm_overlap_auditor import (
     AFFIRMATIVE_WORDS,
     NEGATION_WORDS,
     STATE_ORGAN_HINTS,
+    is_standard_legislative_boilerplate,
     is_valid_cross_reference,
 )
 from mn_legal_overlap_mvp import (
@@ -185,7 +186,11 @@ class CandidateReranker:
         mandate_bonus = 0.16 if (shared_organ and (cos_sim >= 0.50 or lex_sim >= 0.20)) else 0.0
 
         # Penalty for proper delegating cross-references (Art. 30 compliant) & structural boilerplate
-        if not has_term_match and _DEF_BOILERPLATE_RE.search(d_lower):
+        if not has_term_match and (
+            _DEF_BOILERPLATE_RE.search(d_lower)
+            or is_standard_legislative_boilerplate(d_raw)
+            or is_standard_legislative_boilerplate(m_raw)
+        ):
             return 0.0
 
         penalty = 0.0

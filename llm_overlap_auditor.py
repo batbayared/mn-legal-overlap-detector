@@ -59,8 +59,13 @@ SYSTEM_PROMPT = """Та бол Монгол Улсын Улсын Их Хурл�
 5. NO_OVERLAP:
    - Сэдэв, түлхүүр үг ойролцоо боловч зохицуулах харилцаа нь өөр, эсхүл шинэ сайн дурын/нэмэлт зохицуулалт;
    - "... харилцааг ... тухай хуулиар зохицуулна" гэх мэт аль хэдийн зөв шууд ишлэл хийсэн (ХТтХ 30-р зүйлд нийцсэн) заалт;
-   - "Энэ хуульд хэрэглэсэн дараах нэр томьёог дор дурдсан утгаар ойлгоно:" гэх мэт стандарт бүтцийн холбогч өгүүлбэр.
-   Эдгээр тохиолдолд ЗААВАЛ NO_OVERLAP (severity: NONE) гэж ангилна.
+   - ХТтХ-ийн хууль зүйн техникийн жишиг заалт (бие даасан хууль бүрд байх стандарт бүтцийн болон ишлэл заалтууд):
+     а) "... хууль тогтоомж нь Монгол Улсын Үндсэн хууль, ... бүрдэнэ",
+     б) "Монгол Улсын олон улсын гэрээнд энэ хуульд зааснаас өөрөөр заасан бол олон улсын гэрээний заалтыг дагаж мөрдөнө",
+     в) "Энэ хуульд хэрэглэсэн дараах нэр томьёог доор дурдсан утгаар ойлгоно:",
+     г) дотоод зүйл/хэсэг хоорондын цэвэр хасалтын ишлэл ("Энэ хуулийн X нь Y-т заасан тохиолдолд хамаарахгүй"),
+     д) "Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл / хүн, хуулийн этгээдэд Төрийн албаны тухай хууль / Эрүүгийн хууль / Зөрчлийн тухай хуульд заасан хариуцлага хүлээлгэнэ" гэсэн ерөнхий хариуцлагын ишлэлийг өөр салбарын хуультай (Төрийн ордны тухай, Хорио цээрийн тухай, Даатгалын хууль г.м.) харьцуулах үед.
+   Эдгээр тохиолдолд ЗААВАЛ NO_OVERLAP (severity: NONE) гэж ангилна, хэзээ ч EXACT_DUPLICATE гэж бүү үз.
 
 Эрсдэлийн түвшин (severity):
 - HIGH: Шууд зөрчил (NORM_CONTRADICTION), үгчлэн давхардал (EXACT_DUPLICATE), эсвэл суурь нэр томьёоны зөрүү (TERM_CONFLICT).
@@ -91,6 +96,57 @@ ANY_LAW_MENTION_RE = re.compile(
 )
 
 
+_INTERNAL_EXEMPT_RE = re.compile(
+    r"^(?:дараахь?\s+тохиолдолд\s+)?энэ\s+хуулийн\s+\d+(?:\.\d+)*\s+.{0,120}хамаарахгүй[:.]?$",
+    re.IGNORECASE,
+)
+_LEGISLATION_COMP_RE = re.compile(
+    r"тухай\s+хууль\s+тогтоомж\s+нь\s+монгол\s+улсын\s+үндсэн\s+хууль.*бүрдэнэ",
+    re.IGNORECASE,
+)
+_TREATY_SUPREMACY_RE = re.compile(
+    r"монгол\s+улсын\s+олон\s+улсын\s+гэрээнд\s+энэ\s+хуульд\s+зааснаас\s+өөрөөр\s+заасан\s+бол",
+    re.IGNORECASE,
+)
+_DEF_INTRO_RE = re.compile(
+    r"энэ\s+хуульд\s+хэрэглэсэн\s+дараах\s+нэр\s+томьёог\s+доо?р\s+дурдсан\s+утгаар\s+ойлгоно",
+    re.IGNORECASE,
+)
+_LIABILITY_DELEGATE_HEAD_RE = re.compile(
+    r"^энэ\s+хуулийг\s+зөрчсөн\s+(?:албан\s+тушаалтны\s+үйлдэл|хүн,\s*хуулийн\s+этгээдэд)",
+    re.IGNORECASE,
+)
+_CUSTOM_SANCTION_RE = re.compile(r"\b\d+\s*(?:төгрөг|жил|сар|хоног|нэгж)", re.IGNORECASE)
+
+
+def is_standard_legislative_boilerplate(text: str) -> bool:
+    """Return True when a clause is standard Mongolian standalone-law structural boilerplate (ХТтХ жишиг заалт)."""
+    cleaned = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", text or "").strip()
+    if not cleaned:
+        return False
+    low = re.sub(r"\s+", " ", cleaned.lower()).strip()
+    if _DEF_INTRO_RE.search(low):
+        return True
+    if _LEGISLATION_COMP_RE.search(low):
+        return True
+    if _TREATY_SUPREMACY_RE.search(low):
+        return True
+    if len(low) <= 160 and _INTERNAL_EXEMPT_RE.match(low):
+        return True
+    if (
+        len(low) <= 240
+        and _LIABILITY_DELEGATE_HEAD_RE.match(low)
+        and "хариуцлага хүлээлгэнэ" in low
+        and any(
+            ref in low
+            for ref in ("төрийн албаны тухай хуул", "эрүүгийн хуул", "зөрчлийн тухай хуул")
+        )
+        and not _CUSTOM_SANCTION_RE.search(low)
+    ):
+        return True
+    return False
+
+
 def is_valid_cross_reference(draft_text: str) -> bool:
     """Return True when a short draft clause already delegates regulation via a proper statutory cross-reference."""
     cleaned = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", draft_text).strip()
@@ -103,6 +159,20 @@ def is_valid_cross_reference(draft_text: str) -> bool:
 
 def sanitize_llm_result(result: LegalAuditResult, candidate: CandidateOverlap) -> LegalAuditResult:
     """Ensure LLM output never hallucinates an unrelated law or forgets the matched active law citation."""
+    if not candidate.term_match and is_standard_legislative_boilerplate(candidate.draft_raw_text):
+        return LegalAuditResult(
+            overlap_type="NO_OVERLAP",
+            severity="NONE",
+            confidence=0.94,
+            violated_law_article=f"{candidate.matched_act_title}, {candidate.matched_provision_code}",
+            legal_reasoning=(
+                "Төслийн заалт нь бие даасан хууль бүрд заавал тусгадаг Хууль тогтоомжийн тухай хуулийн "
+                "хууль зүйн техникийн нийтлэг жишиг/бүтцийн заалт бөгөөд өөр салбарын хуультай "
+                "бодит давхардал буюу зөрчил үүсгээгүй."
+            ),
+            suggested_draft_revision="Өөрчлөлт оруулах шаардлагагүй.",
+        )
+
     if is_valid_cross_reference(candidate.draft_raw_text):
         return LegalAuditResult(
             overlap_type="NO_OVERLAP",
@@ -185,6 +255,19 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
     draft_l = candidate.draft_raw_text.lower()
     active_l = candidate.matched_raw_text.lower()
     ref_label = f"{candidate.matched_act_title}, {candidate.matched_provision_code}"
+
+    if not candidate.term_match and is_standard_legislative_boilerplate(candidate.draft_raw_text):
+        return LegalAuditResult(
+            overlap_type="NO_OVERLAP",
+            severity="NONE",
+            confidence=0.94,
+            violated_law_article=ref_label,
+            legal_reasoning=(
+                "Төслийн заалт нь бие даасан хууль бүрд байх Хууль тогтоомжийн тухай хуулийн "
+                "хууль зүйн техникийн нийтлэг жишиг/бүтцийн заалт тул бодит давхардал үүсгээгүй."
+            ),
+            suggested_draft_revision="Өөрчлөлт оруулах шаардлагагүй.",
+        )
 
     if is_valid_cross_reference(candidate.draft_raw_text):
         return LegalAuditResult(
