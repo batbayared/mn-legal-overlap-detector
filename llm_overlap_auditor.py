@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Literal, Optional, cast
+from typing import Any, Literal, Optional
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -359,6 +359,44 @@ def _coerce_audit_result(payload: dict[str, Any], candidate: CandidateOverlap) -
     return LegalAuditResult.model_validate(data)
 
 
+def _is_unsupported_param_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("response_format", "temperature", "unsupported_value", "unsupported parameter")) or (
+        "400" in msg and ("invalid" in msg or "param" in msg or "format" in msg)
+    )
+
+
+async def call_json_chat_completion(
+    client: Any,
+    *,
+    model_name: str,
+    messages: list[dict[str, str]],
+    temperature: float = 0.1,
+    max_tokens: int = 3000,
+    timeout: float = 90.0,
+) -> Any:
+    """Call OpenAI/OpenRouter chat completions requesting JSON, retrying without strict params if unsupported."""
+    try:
+        return await client.chat.completions.create(
+            model=model_name,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            messages=messages,
+            response_format={"type": "json_object"},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        if not _is_unsupported_param_error(exc):
+            raise
+        logger.info("Retrying %s without strict response_format/temperature: %s", model_name, exc)
+        return await client.chat.completions.create(
+            model=model_name,
+            max_tokens=max_tokens,
+            messages=messages,
+            timeout=timeout,
+        )
+
+
 class LegislativeOverlapAuditor:
     """Async 2-tier OpenRouter/vLLM Legislative Auditor with loud fallback tracking."""
 
@@ -370,7 +408,7 @@ class LegislativeOverlapAuditor:
         fallback_model: Optional[str] = None,
         ai_mode: Optional[str] = None,
         fast_model: Optional[str] = None,
-        use_two_tier: bool = True,
+        use_two_tier: Optional[bool] = None,
     ) -> None:
         from ai.runtime_provider import assert_zero_egress_url, resolve_ai_runtime
 
@@ -389,7 +427,14 @@ class LegislativeOverlapAuditor:
         else:
             self.fast_model = (fast_model or os.getenv("LLM_FAST_MODEL") or DEFAULT_CLOUD_FAST_MODEL).strip()
         self.fallback_model: str = fallback_model or runtime.fallback_model
-        self.use_two_tier: bool = bool(use_two_tier)
+        if use_two_tier is not None:
+            self.use_two_tier: bool = bool(use_two_tier)
+        else:
+            env_two_tier = os.getenv("LLM_USE_TWO_TIER")
+            if env_two_tier is not None:
+                self.use_two_tier = env_two_tier.strip().lower() in {"1", "true", "yes", "on"}
+            else:
+                self.use_two_tier = True
         if self.ai_mode == "onprem":
             self.api_key = (api_key or os.getenv("ONPREM_LLM_API_KEY") or "onprem-local-key").strip()
         else:
@@ -448,16 +493,16 @@ class LegislativeOverlapAuditor:
         candidate: CandidateOverlap,
         tier: str,
     ) -> LegalAuditResult:
-        resp = await cast(Any, self._client).chat.completions.create(
-            model=model_name,
+        resp = await call_json_chat_completion(
+            self._client,
+            model_name=model_name,
             temperature=0.1,
-            max_tokens=1500,
+            max_tokens=3000,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            response_format={"type": "json_object"},
-            timeout=45.0,
+            timeout=90.0,
         )
         self.record_usage(resp, tier=tier)
         raw_content = resp.choices[0].message.content or ""

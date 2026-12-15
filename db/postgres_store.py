@@ -1248,6 +1248,74 @@ class PostgresLegalStore:
             )
             return _scalar_int(cur)
 
+    def get_act_provisions_with_embeddings(
+        self,
+        act_id: str,
+    ) -> tuple[list[ParsedProvision], Optional[np.ndarray], list[ParsedDefinition]]:
+        """Load persisted provisions, normalized embeddings, and definitions for an act/draft."""
+        aid = _coerce_uuid(act_id)
+        if aid is None:
+            return ([], None, [])
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id::text, provision_code, hierarchy_level, chapter_title,
+                       article_number, article_title, paragraph_number,
+                       raw_text, contextual_text, embedding::text AS embedding_str
+                FROM legal_provisions
+                WHERE act_id = %s::uuid
+                ORDER BY article_number NULLS LAST, provision_code
+                """,
+                (aid,),
+            )
+            rows = _rows_to_dicts(cur)
+            if not rows:
+                return ([], None, [])
+
+            provisions: list[ParsedProvision] = []
+            vecs: list[np.ndarray] = []
+            for row in rows:
+                provisions.append(
+                    ParsedProvision(
+                        id=str(row["id"]),
+                        provision_code=str(row["provision_code"] or ""),
+                        hierarchy_level=str(row["hierarchy_level"] or "clause"),
+                        chapter_title=str(row["chapter_title"] or ""),
+                        article_number=str(row["article_number"] or ""),
+                        article_title=str(row["article_title"] or ""),
+                        paragraph_number=str(row["paragraph_number"] or ""),
+                        raw_text=str(row["raw_text"] or ""),
+                        contextual_text=str(row["contextual_text"] or row["raw_text"] or ""),
+                    )
+                )
+                emb_str = row.get("embedding_str") or ""
+                if emb_str:
+                    arr = np.fromstring(str(emb_str).strip("[]"), sep=",", dtype=np.float32)
+                    if arr.size == 1024:
+                        vecs.append(arr)
+
+            cur.execute(
+                """
+                SELECT id::text, term, normalized_term, definition_text, provision_id::text
+                FROM legal_definitions
+                WHERE act_id = %s::uuid
+                """,
+                (aid,),
+            )
+            defs = [
+                ParsedDefinition(
+                    id=str(d["id"]),
+                    term=str(d["term"] or ""),
+                    normalized_term=str(d["normalized_term"] or ""),
+                    definition_text=str(d["definition_text"] or ""),
+                    provision_id=str(d["provision_id"] or ""),
+                )
+                for d in _rows_to_dicts(cur)
+            ]
+
+        emb_mat = np.vstack(vecs).astype(np.float32) if len(vecs) == len(provisions) else None
+        return (provisions, emb_mat, defs)
+
     def list_kg_graph_for_active_acts(self) -> list[dict[str, Any]]:
         """Load active non-draft acts with persisted KG entities, edges, provisions, and definitions."""
         with self._connect() as conn, conn.cursor() as cur:

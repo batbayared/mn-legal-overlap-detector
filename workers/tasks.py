@@ -483,7 +483,43 @@ class AuditJobManager:
         cleaned_text, _ = clean_raw_legal_text(draft_text)
         return self.parser.parse(cleaned_text or draft_text, draft_title)
 
-    def _audit_candidate_sync(self, candidate: CandidateOverlap, use_llm: bool) -> dict[str, Any]:
+    def _resolve_auditor(self, payload: dict[str, Any]) -> LegislativeOverlapAuditor:
+        req_model = str(payload.get("llm_model") or "").strip()
+        req_two_tier = payload.get("use_two_tier")
+        if not req_model or req_model == "auto":
+            if req_two_tier is None:
+                return self.auditor
+            return LegislativeOverlapAuditor(
+                api_key=getattr(self.auditor, "api_key", None),
+                base_url=getattr(self.auditor, "base_url", None),
+                model=getattr(self.auditor, "model", None),
+                fallback_model=getattr(self.auditor, "fallback_model", None),
+                ai_mode=getattr(self.auditor, "ai_mode", None),
+                fast_model=getattr(self.auditor, "fast_model", None),
+                use_two_tier=bool(req_two_tier),
+            )
+        if req_model == "two-tier-default":
+            return LegislativeOverlapAuditor(
+                api_key=getattr(self.auditor, "api_key", None),
+                base_url=getattr(self.auditor, "base_url", None),
+                ai_mode=getattr(self.auditor, "ai_mode", None),
+                use_two_tier=True,
+            )
+        return LegislativeOverlapAuditor(
+            api_key=getattr(self.auditor, "api_key", None),
+            base_url=getattr(self.auditor, "base_url", None),
+            model=req_model,
+            ai_mode=getattr(self.auditor, "ai_mode", None),
+            use_two_tier=bool(req_two_tier) if req_two_tier is not None else False,
+        )
+
+    def _audit_candidate_sync(
+        self,
+        candidate: CandidateOverlap,
+        use_llm: bool,
+        auditor: Optional[LegislativeOverlapAuditor] = None,
+    ) -> dict[str, Any]:
+        active_auditor = auditor or self.auditor
         if not use_llm:
             res = sanitize_llm_result(heuristic_audit(candidate), candidate)
             return {
@@ -505,7 +541,7 @@ class AuditJobManager:
                 "audit_warning": None,
                 **res.model_dump(),
             }
-        return asyncio.run(self.auditor.audit_pair(candidate, use_llm=True))
+        return asyncio.run(active_auditor.audit_pair(candidate, use_llm=True))
 
     def _load_active_kg_graph(self) -> list[dict[str, Any]]:
         if hasattr(self.legal_store, "list_kg_graph_for_active_acts"):
@@ -538,6 +574,7 @@ class AuditJobManager:
         kg_dicts: Optional[list[dict[str, Any]]] = None,
         zzs_dicts: Optional[list[dict[str, Any]]] = None,
         llm_warnings: Optional[list[str]] = None,
+        auditor: Optional[LegislativeOverlapAuditor] = None,
     ) -> dict[str, Any]:
         payload = payload or {}
         findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
@@ -572,11 +609,22 @@ class AuditJobManager:
         if save_findings and draft_act_id and deduped:
             _save_findings_compat(self.legal_store, draft_act_id, deduped, job_id=job_id)
 
+        active_auditor = auditor or self.auditor
         use_llm = bool(payload.get("use_llm", False))
         any_fallback = any(f.get("audit_engine") == "heuristic_fallback" for f in raw_findings) or (
-            use_llm and self.auditor.client is None
+            use_llm and active_auditor.client is None
         )
         audit_engine = "heuristic_fallback" if (not use_llm or any_fallback) else "llm"
+        auditor_model_profile = (
+            "heuristic"
+            if not use_llm
+            else (
+                f"{getattr(active_auditor, 'fast_model', '')} -> {getattr(active_auditor, 'model', '')}"
+                if getattr(active_auditor, "use_two_tier", False)
+                and getattr(active_auditor, "fast_model", "") != getattr(active_auditor, "model", "")
+                else str(getattr(active_auditor, "model", ""))
+            )
+        )
 
         gaps_out = gap_dicts if gap_dicts is not None else [asdict(g) for g in self.gap_detector.analyze(parsed)]
         if kg_dicts is not None:
@@ -616,6 +664,8 @@ class AuditJobManager:
             "filename": str(payload.get("filename") or ""),
             "use_llm": use_llm,
             "audit_engine": audit_engine,
+            "auditor_model_profile": auditor_model_profile,
+            "llm_usage": dict(getattr(active_auditor, "usage_stats", {}) or {}),
             "llm_warnings": warnings_list,
             "embedding_mode": self.embedder.active_mode,
             "embedding_model": self.embedder.active_model,
@@ -713,6 +763,7 @@ class AuditJobManager:
                 max_total=int(payload.get("max_total", 30)),
             )
 
+            active_auditor = self._resolve_auditor(payload)
             use_llm = bool(payload.get("use_llm", False))
             self.job_store.update_job(
                 job_id,
@@ -720,7 +771,7 @@ class AuditJobManager:
                 progress=total,
                 total=total,
                 message=(
-                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ (LLM / цоорхой / ЗЗС) хийж байна..."
+                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ ({active_auditor.model}) хийж байна..."
                     if use_llm
                     else f"{total}/{total} заалт шалгагдлаа. Тайлан бэлтгэж байна..."
                 ),
@@ -736,12 +787,12 @@ class AuditJobManager:
                     list[dict[str, Any]],
                 ]:
                     llm_warns: list[str] = []
-                    findings_res = await self.auditor.audit_candidates(
+                    findings_res = await active_auditor.audit_candidates(
                         filtered_candidates,
                         use_llm=True,
                         max_concurrency=int(payload.get("max_concurrency", 5)),
                     )
-                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor)
+                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=active_auditor)
                     llm_warns.extend(g_warns)
                     graph = await asyncio.to_thread(self._load_active_kg_graph)
                     kg_res = [
@@ -753,7 +804,7 @@ class AuditJobManager:
                         [f for f in findings_res if f.get("overlap_type") != "NO_OVERLAP"],
                         gaps_res,
                         kg_res,
-                        auditor=self.auditor,
+                        auditor=active_auditor,
                         use_llm=True,
                     )
                     llm_warns.extend(z_warns)
@@ -762,7 +813,10 @@ class AuditJobManager:
                 raw_findings, gaps_out, kg_out, llm_w, zzs_out = asyncio.run(_run_all_llm_sync())
                 warnings.extend(llm_w)
             else:
-                raw_findings = [self._audit_candidate_sync(cand, use_llm=False) for cand in filtered_candidates]
+                raw_findings = [
+                    self._audit_candidate_sync(cand, use_llm=False, auditor=active_auditor)
+                    for cand in filtered_candidates
+                ]
                 gaps_out = [asdict(g) for g in self.gap_detector.analyze(parsed)]
                 active_graph = self._load_active_kg_graph()
                 kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
@@ -788,6 +842,7 @@ class AuditJobManager:
                 kg_dicts=kg_out,
                 zzs_dicts=zzs_out,
                 llm_warnings=warnings,
+                auditor=active_auditor,
             )
             self.job_store.update_job(
                 job_id,
@@ -881,6 +936,7 @@ class AuditJobManager:
                 max_total=int(payload.get("max_total", 30)),
             )
 
+            active_auditor = self._resolve_auditor(payload)
             use_llm = bool(payload.get("use_llm", False))
             await asyncio.to_thread(
                 self.job_store.update_job,
@@ -889,26 +945,26 @@ class AuditJobManager:
                 progress=total,
                 total=total,
                 message=(
-                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ (LLM / цоорхой / ЗЗС) хийж байна..."
+                    f"{total}/{total} заалт шалгагдлаа. AI хууль зүйн шинжилгээ ({active_auditor.model}) хийж байна..."
                     if use_llm
                     else f"{total}/{total} заалт шалгагдлаа. Тайлан бэлтгэж байна..."
                 ),
             )
             if use_llm:
-                raw_findings = await self.auditor.audit_candidates(
+                raw_findings = await active_auditor.audit_candidates(
                     filtered_candidates,
                     use_llm=True,
                     max_concurrency=int(payload.get("max_concurrency", 5)),
                 )
             else:
                 raw_findings = [
-                    self._audit_candidate_sync(cand, use_llm=False)
+                    self._audit_candidate_sync(cand, use_llm=False, auditor=active_auditor)
                     for cand in filtered_candidates
                 ]
 
             warnings: list[str] = []
             if use_llm:
-                gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=self.auditor)
+                gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=active_auditor)
                 warnings.extend(gap_warns)
             else:
                 gaps_out = [asdict(g) for g in await asyncio.to_thread(self.gap_detector.analyze, parsed)]
@@ -921,7 +977,7 @@ class AuditJobManager:
                     [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"],
                     gaps_out,
                     kg_out,
-                    auditor=self.auditor,
+                    auditor=active_auditor,
                     use_llm=True,
                 )
                 zzs_out = list(zzs_bundle.get("proposals") or [])
@@ -951,6 +1007,7 @@ class AuditJobManager:
                 kg_out,
                 zzs_out,
                 warnings,
+                active_auditor,
             )
             await asyncio.to_thread(
                 self.job_store.update_job,

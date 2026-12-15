@@ -653,16 +653,18 @@ class LegalGapDetector:
         for try_model in candidate_models:
             last_model = try_model
             try:
-                resp = await client.chat.completions.create(
-                    model=try_model,
+                from llm_overlap_auditor import call_json_chat_completion
+
+                resp = await call_json_chat_completion(
+                    client,
+                    model_name=try_model,
                     temperature=0.1,
                     max_tokens=3000,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    response_format={"type": "json_object"},
-                    timeout=60.0,
+                    timeout=90.0,
                 )
                 if hasattr(auditor, "record_usage"):
                     auditor.record_usage(resp, tier="tier1")

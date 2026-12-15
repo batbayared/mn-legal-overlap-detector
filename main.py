@@ -44,7 +44,13 @@ from legalinfo_cleaner import (
     fetch_legalinfo_html,
 )
 from llm_overlap_auditor import LegislativeOverlapAuditor
-from mn_legal_overlap_mvp import AdaptiveEmbeddingProvider, create_legal_store
+from mn_legal_overlap_mvp import (
+    AdaptiveEmbeddingProvider,
+    CandidateOverlap,
+    ParsedActResult,
+    ParsedProvision,
+    create_legal_store,
+)
 from monitoring.telemetry import TelemetryManager
 from security.audit_log import AuditLogger
 from security.auth import (
@@ -121,6 +127,40 @@ class IngestUrlRequest(BaseModel):
     use_playwright_fallback: bool = False
 
 
+CURATED_MODELS_CATALOG: list[dict[str, Any]] = [
+    {
+        "id": "auto",
+        "label": "Серверийн үндсэн загвар (Auto)",
+        "tier": "default",
+    },
+    {
+        "id": "anthropic/claude-sonnet-4.6",
+        "label": "Claude Sonnet 4.6 (Хамгийн өндөр хууль зүйн чанар)",
+        "tier": "frontier",
+    },
+    {
+        "id": "openai/gpt-5.4",
+        "label": "OpenAI GPT-5.4 (Гүн дүн шинжилгээ)",
+        "tier": "frontier",
+    },
+    {
+        "id": "google/gemini-3.1-pro-preview",
+        "label": "Gemini 3.1 Pro (Урт контекст / системчилэл)",
+        "tier": "frontier",
+    },
+    {
+        "id": "qwen/qwen3-235b-a22b-2507",
+        "label": "Qwen3 235B A22B (Хамгийн хямд шилдэг Open-Weights)",
+        "tier": "open_weights",
+    },
+    {
+        "id": "two-tier-default",
+        "label": "2-шатлалт хэмнэлттэй (Gemini Flash-Lite → Qwen 2.5 72B)",
+        "tier": "two_tier",
+    },
+]
+
+
 class TextAuditRequest(BaseModel):
     raw_text: str = Field(..., min_length=10)
     title: Optional[str] = Field(default="Хуулийн төсөл")
@@ -130,6 +170,22 @@ class TextAuditRequest(BaseModel):
     use_reranker: bool = True
     sector: Optional[str] = None
     save_findings: bool = True
+    llm_model: Optional[str] = None
+    use_two_tier: Optional[bool] = None
+
+
+class ModelCompareRequest(BaseModel):
+    models: list[str] = Field(
+        default_factory=lambda: [
+            "anthropic/claude-sonnet-4.6",
+            "openai/gpt-5.4",
+            "google/gemini-3.1-pro-preview",
+            "qwen/qwen3-235b-a22b-2507",
+        ]
+    )
+    max_candidates: int = Field(default=30, ge=1, le=50)
+    threshold: float = Field(default=0.62, ge=0.0, le=1.0)
+    top_k: int = Field(default=2, ge=1, le=10)
 
 
 class LoginRequest(BaseModel):
@@ -438,6 +494,43 @@ def _ingest_cleaned_act_sync(cleaned: CleanedAct, is_draft: bool = False) -> dic
     }
 
 
+def _resolve_request_auditor(
+    llm_model: Optional[str] = None,
+    use_two_tier: Optional[bool] = None,
+) -> LegislativeOverlapAuditor:
+    req_model = str(llm_model or "").strip()
+    if not req_model or req_model == "auto":
+        if use_two_tier is None:
+            return state.auditor
+        scoped = LegislativeOverlapAuditor(
+            api_key=state.auditor.api_key,
+            base_url=state.auditor.base_url,
+            model=state.auditor.model,
+            fallback_model=state.auditor.fallback_model,
+            ai_mode=state.auditor.ai_mode,
+            fast_model=state.auditor.fast_model,
+            use_two_tier=bool(use_two_tier),
+        )
+    elif req_model == "two-tier-default":
+        scoped = LegislativeOverlapAuditor(
+            api_key=state.auditor.api_key,
+            base_url=state.auditor.base_url,
+            ai_mode=state.auditor.ai_mode,
+            use_two_tier=True,
+        )
+    else:
+        scoped = LegislativeOverlapAuditor(
+            api_key=state.auditor.api_key,
+            base_url=state.auditor.base_url,
+            model=req_model,
+            ai_mode=state.auditor.ai_mode,
+            use_two_tier=bool(use_two_tier) if use_two_tier is not None else False,
+        )
+    if scoped.client is None and state.auditor.client is not None:
+        scoped.client = state.auditor.client
+    return scoped
+
+
 async def _run_audit_pipeline(
     cleaned: CleanedAct,
     filename: str,
@@ -449,6 +542,8 @@ async def _run_audit_pipeline(
     sector: Optional[str] = None,
     user: Optional[AuthUser] = None,
     exclude_law_id: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    use_two_tier: Optional[bool] = None,
 ) -> dict[str, Any]:
     parsed = await asyncio.to_thread(state.parser.parse, cleaned.clean_text, cleaned.title)
     if getattr(cleaned, "amendments", None):
@@ -530,7 +625,8 @@ async def _run_audit_pipeline(
         )
         rerank_stats_dict = asdict(rerank_stats)
 
-    raw_findings = await state.auditor.audit_candidates(
+    active_auditor = _resolve_request_auditor(llm_model=llm_model, use_two_tier=use_two_tier)
+    raw_findings = await active_auditor.audit_candidates(
         candidates,
         use_llm=use_llm,
         max_concurrency=5,
@@ -543,9 +639,18 @@ async def _run_audit_pipeline(
             llm_warnings.append(str(w))
 
     any_fallback = any(item.get("audit_engine") == "heuristic_fallback" for item in raw_findings) or (
-        use_llm and state.auditor.client is None
+        use_llm and active_auditor.client is None
     )
     audit_engine = "heuristic_fallback" if (not use_llm or any_fallback) else "llm"
+    auditor_model_profile = (
+        "heuristic"
+        if not use_llm
+        else (
+            f"{active_auditor.fast_model} -> {active_auditor.model}"
+            if active_auditor.use_two_tier and active_auditor.fast_model != active_auditor.model
+            else active_auditor.model
+        )
+    )
 
     findings = [f for f in raw_findings if f["overlap_type"] != "NO_OVERLAP"]
     deduped: list[dict[str, Any]] = []
@@ -572,7 +677,7 @@ async def _run_audit_pipeline(
     if use_llm:
         gaps_dicts, gap_warnings = await state.gap_detector.analyze_with_llm(
             parsed,
-            auditor=state.auditor,
+            auditor=active_auditor,
             full_text=cleaned.clean_text,
         )
         for w in gap_warnings:
@@ -602,7 +707,7 @@ async def _run_audit_pipeline(
             deduped,
             gaps_dicts,
             kg_dicts,
-            auditor=state.auditor,
+            auditor=active_auditor,
             use_llm=True,
         )
         zzs_dicts = list(zzs_bundle.get("proposals") or [])
@@ -638,6 +743,8 @@ async def _run_audit_pipeline(
         "threshold": threshold,
         "use_llm": use_llm,
         "audit_engine": audit_engine,
+        "auditor_model_profile": auditor_model_profile,
+        "llm_usage": dict(active_auditor.usage_stats),
         "llm_warnings": llm_warnings,
         "embedding_mode": state.embedder.active_mode,
         "embedding_model": state.embedder.active_model,
@@ -690,6 +797,20 @@ async def health() -> dict[str, Any]:
         "llm_configured": bool(state.auditor.api_key),
         "available_ram_gb": state.embedder.available_ram_gb(),
         **db_stats,
+    }
+
+
+@app.get("/api/v1/models")
+async def list_available_models(
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    return {
+        "default_model": state.auditor.model,
+        "fast_model": state.auditor.fast_model,
+        "use_two_tier": state.auditor.use_two_tier,
+        "ai_mode": state.runtime_config.ai_mode,
+        "models": CURATED_MODELS_CATALOG,
     }
 
 
@@ -1031,6 +1152,8 @@ async def audit_draft_docx(
     keep_tables: bool = Form(False),
     save_findings: bool = Form(True),
     sector: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
+    use_two_tier: Optional[bool] = Form(None),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1057,6 +1180,8 @@ async def audit_draft_docx(
             save_findings=save_findings,
             sector=sector,
             user=user,
+            llm_model=llm_model,
+            use_two_tier=use_two_tier,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_DOCX",
@@ -1085,6 +1210,8 @@ async def audit_draft_pdf(
     use_reranker: bool = Form(True),
     save_findings: bool = Form(True),
     sector: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
+    use_two_tier: Optional[bool] = Form(None),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1117,6 +1244,8 @@ async def audit_draft_pdf(
             save_findings=save_findings,
             sector=sector,
             user=user,
+            llm_model=llm_model,
+            use_two_tier=use_two_tier,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_PDF",
@@ -1166,6 +1295,8 @@ async def audit_draft_text(
         save_findings=req.save_findings,
         sector=req.sector,
         user=user,
+        llm_model=req.llm_model,
+        use_two_tier=req.use_two_tier,
     )
     state.audit_logger.log(
         action="AUDIT_DRAFT_TEXT",
@@ -1188,6 +1319,8 @@ async def create_audit_job(
     use_llm: bool = Form(True),
     use_celery: bool = Form(False),
     sector: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
+    use_two_tier: Optional[bool] = Form(None),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1201,6 +1334,8 @@ async def create_audit_job(
         "top_k": top_k,
         "use_llm": use_llm,
         "sector": sector,
+        "llm_model": llm_model,
+        "use_two_tier": use_two_tier,
         "draft_title": title or (file.filename if file else "Хуулийн төсөл"),
         "user_id": owner_id,
         "username": user.username,
@@ -1486,6 +1621,224 @@ async def get_audit_run_endpoint(
     if report is None:
         raise HTTPException(status_code=404, detail=f"Audit report not found: {audit_id}")
     return report
+
+
+@app.post("/api/v1/audits/{audit_id}/compare-models")
+@limiter.limit("10/minute")
+async def compare_audit_models(
+    audit_id: str,
+    req: ModelCompareRequest,
+    request: Request,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst")),
+) -> dict[str, Any]:
+    _ensure_ready()
+    _enforce_daily_quota(user)
+    report = await asyncio.to_thread(_load_audit_report_for_user, audit_id, user)
+    if report is None:
+        raise HTTPException(status_code=404, detail=f"Audit report not found: {audit_id}")
+
+    models_to_run = [m.strip() for m in req.models if m and m.strip()]
+    if not models_to_run:
+        raise HTTPException(status_code=422, detail="At least one model ID is required.")
+
+    draft_title = str(report.get("draft_title") or "Хуулийн төсөл")
+    candidates: list[CandidateOverlap] = []
+    provisions: list[ParsedProvision] = []
+    defs_list: list[Any] = []
+
+    if hasattr(state.store, "get_act_provisions_with_embeddings"):
+        loaded_provs, loaded_embs, loaded_defs = await asyncio.to_thread(
+            state.store.get_act_provisions_with_embeddings,
+            audit_id,
+        )
+        if loaded_provs and loaded_embs is not None:
+            provisions = loaded_provs
+            defs_list = loaded_defs
+            raw_cands = await asyncio.to_thread(
+                state.store.find_candidate_overlaps,
+                provisions,
+                loaded_embs,
+                defs_list,
+                threshold=req.threshold,
+                top_k=req.top_k,
+            )
+            candidates, _ = await asyncio.to_thread(
+                state.reranker.rerank_and_filter,
+                raw_cands,
+                max_total=req.max_candidates,
+            )
+
+    if not candidates:
+        seen_provs: dict[str, ParsedProvision] = {}
+        for idx, f in enumerate(report.get("findings") or [], start=1):
+            code = str(f.get("draft_provision_code") or f"{idx}.1")
+            raw_txt = str(f.get("draft_raw_text") or "")
+            art_title = str(f.get("draft_article_title") or "")
+            if code not in seen_provs:
+                seen_provs[code] = ParsedProvision(
+                    id=f"cmp-{idx}",
+                    provision_code=code,
+                    hierarchy_level="clause",
+                    chapter_title="",
+                    article_number=code.split(".")[0] if "." in code else str(idx),
+                    article_title=art_title,
+                    paragraph_number="",
+                    raw_text=raw_txt,
+                    contextual_text=f"{art_title}: {raw_txt}".strip(": "),
+                )
+            p = seen_provs[code]
+            candidates.append(
+                CandidateOverlap(
+                    draft_provision_id=p.id,
+                    draft_provision_code=code,
+                    draft_raw_text=raw_txt,
+                    draft_contextual_text=p.contextual_text,
+                    draft_article_title=art_title,
+                    matched_act_id=str(f.get("matched_act_id") or ""),
+                    matched_act_title=str(f.get("matched_act_title") or ""),
+                    matched_provision_id=str(f.get("matched_provision_id") or f"m-{idx}"),
+                    matched_provision_code=str(f.get("matched_provision_code") or ""),
+                    matched_article_title=str(f.get("matched_article_title") or ""),
+                    matched_raw_text=str(f.get("matched_raw_text") or ""),
+                    matched_contextual_text=str(f.get("matched_raw_text") or ""),
+                    cosine_similarity=float(f.get("cosine_similarity") or 0.7),
+                    lexical_similarity=float(f.get("lexical_similarity") or 0.2),
+                    combined_score=float(f.get("combined_score") or 0.7),
+                    term_match=f.get("term_match"),
+                )
+            )
+        provisions = list(seen_provs.values())
+        candidates = candidates[: req.max_candidates]
+
+    parsed = ParsedActResult(title=draft_title, provisions=provisions, definitions=defs_list)
+    full_text = "\n".join(p.raw_text for p in provisions)
+
+    def _load_kg_acts() -> list[dict[str, Any]]:
+        if hasattr(state.store, "list_kg_graph_for_active_acts"):
+            try:
+                graph = state.store.list_kg_graph_for_active_acts()
+                if graph:
+                    return list(graph)
+            except Exception:
+                pass
+        return [a for a in state.store.list_acts() if not a.get("is_draft")]
+
+    active_graph = await asyncio.to_thread(_load_kg_acts)
+
+    async def _eval_single_model(model_id: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        use_two = model_id == "two-tier-default"
+        aud = _resolve_request_auditor(llm_model=model_id, use_two_tier=use_two)
+        raw_findings = await aud.audit_candidates(candidates, use_llm=True, max_concurrency=5)
+        warns: list[str] = []
+        for item in raw_findings:
+            w = item.get("audit_warning")
+            if w and w not in warns:
+                warns.append(str(w))
+
+        active_findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
+        gaps_dicts, gap_w = await state.gap_detector.analyze_with_llm(parsed, auditor=aud, full_text=full_text)
+        for w in gap_w:
+            if w not in warns:
+                warns.append(w)
+
+        kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, active_findings)
+        kg_dicts = [asdict(k) for k in kg_insights]
+        zzs_bundle, zzs_w = await state.zzs_generator.generate_with_llm(
+            parsed.title,
+            active_findings,
+            gaps_dicts,
+            kg_dicts,
+            auditor=aud,
+            use_llm=True,
+        )
+        for w in zzs_w:
+            if w not in warns:
+                warns.append(w)
+
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        zzs_list = list(zzs_bundle.get("proposals") or [])
+        profile = (
+            f"{aud.fast_model} -> {aud.model}"
+            if aud.use_two_tier and aud.fast_model != aud.model
+            else aud.model
+        )
+        return {
+            "model": model_id,
+            "profile": profile,
+            "total_findings": len(active_findings),
+            "high_severity": sum(1 for f in active_findings if f.get("severity") == "HIGH"),
+            "medium_severity": sum(1 for f in active_findings if f.get("severity") == "MEDIUM"),
+            "low_severity": sum(1 for f in active_findings if f.get("severity") == "LOW"),
+            "by_type": {
+                "EXACT_DUPLICATE": sum(1 for f in active_findings if f.get("overlap_type") == "EXACT_DUPLICATE"),
+                "NORM_CONTRADICTION": sum(1 for f in active_findings if f.get("overlap_type") == "NORM_CONTRADICTION"),
+                "MANDATE_OVERLAP": sum(1 for f in active_findings if f.get("overlap_type") == "MANDATE_OVERLAP"),
+                "TERM_CONFLICT": sum(1 for f in active_findings if f.get("overlap_type") == "TERM_CONFLICT"),
+            },
+            "gaps_detected": len(gaps_dicts),
+            "zzs_proposals_count": len(zzs_list),
+            "warnings_count": len(warns),
+            "warnings": warns,
+            "elapsed_s": elapsed_s,
+            "usage": dict(aud.usage_stats),
+            "raw_verdicts": [
+                {
+                    "draft_provision_code": f.get("draft_provision_code"),
+                    "matched_act_title": f.get("matched_act_title"),
+                    "matched_provision_code": f.get("matched_provision_code"),
+                    "overlap_type": f.get("overlap_type"),
+                    "severity": f.get("severity"),
+                    "confidence": f.get("confidence"),
+                    "legal_reasoning": f.get("legal_reasoning"),
+                    "suggested_draft_revision": f.get("suggested_draft_revision"),
+                }
+                for f in raw_findings
+            ],
+            "zzs_proposals": zzs_list,
+        }
+
+    model_results = [await _eval_single_model(m_id) for m_id in models_to_run]
+
+    # Consensus calculation across evaluated candidate pairs
+    pair_votes: dict[tuple[str, str, str], list[str]] = {}
+    for res in model_results:
+        for v in res["raw_verdicts"]:
+            key = (
+                str(v.get("draft_provision_code") or ""),
+                str(v.get("matched_act_title") or ""),
+                str(v.get("matched_provision_code") or ""),
+            )
+            pair_votes.setdefault(key, []).append(str(v.get("overlap_type") or "NO_OVERLAP"))
+
+    unanimous_overlaps = 0
+    majority_overlaps = 0
+    majority_thresh = max(1, (len(model_results) // 2) + 1)
+    for votes in pair_votes.values():
+        non_clean = sum(1 for vt in votes if vt != "NO_OVERLAP")
+        if non_clean == len(model_results):
+            unanimous_overlaps += 1
+        if non_clean >= majority_thresh:
+            majority_overlaps += 1
+
+    state.audit_logger.log(
+        action="COMPARE_MODELS",
+        resource=audit_id,
+        user=user,
+        ip_address=_get_client_ip(request),
+        details={"models": models_to_run, "candidates": len(candidates)},
+    )
+    return {
+        "audit_id": audit_id,
+        "draft_title": draft_title,
+        "candidate_pairs_count": len(candidates),
+        "models": model_results,
+        "consensus": {
+            "total_evaluated_pairs": len(pair_votes),
+            "unanimous_overlaps": unanimous_overlaps,
+            "majority_overlaps": majority_overlaps,
+        },
+    }
 
 
 @app.delete("/api/v1/audits/{audit_id}")

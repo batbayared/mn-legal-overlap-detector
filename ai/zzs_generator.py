@@ -665,15 +665,17 @@ class ZZSCompanionGenerator:
         ]
 
         async def _call_zzs_model(model_name: str, prompt_text: str, tier: str) -> list[dict[str, Any]]:
-            resp = await client.chat.completions.create(
-                model=model_name,
+            from llm_overlap_auditor import call_json_chat_completion
+
+            resp = await call_json_chat_completion(
+                client,
+                model_name=model_name,
                 temperature=0.15,
                 max_tokens=4096,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt_text},
                 ],
-                response_format={"type": "json_object"},
                 timeout=90.0,
             )
             if hasattr(auditor, "record_usage"):

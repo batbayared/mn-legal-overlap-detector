@@ -598,6 +598,10 @@
     const useLlm = useLlmToggle.checked;
     const sector = sectorSelect.value;
     const useSse = useSseToggle.checked;
+    const modelSelEl = document.getElementById("llm-model-select");
+    const selectedModel = modelSelEl ? modelSelEl.value : "auto";
+    const useTwoTierParam =
+      selectedModel === "two-tier-default" ? "true" : selectedModel !== "auto" ? "false" : "";
 
     if (inputMode === "file" && !selectedFile) return;
     if (inputMode === "text" && !pasteTextArea.value.trim()) return;
@@ -622,6 +626,8 @@
         form.append("use_celery", "true");
         form.append("top_k", "2");
         if (sector) form.append("sector", sector);
+        if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
+        if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
 
         updateSseProgress(0, 100, "Аудитын даалгавар бүртгэж байна...", 5);
         const jobResp = await apiFetch("/api/v1/jobs/audit", {
@@ -648,6 +654,8 @@
         form.append("use_celery", "true");
         form.append("top_k", "2");
         if (sector) form.append("sector", sector);
+        if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
+        if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
 
         const resp = await apiFetch(endpoint, { method: "POST", body: form });
         if (!resp.ok) {
@@ -655,17 +663,21 @@
         }
         data = await resp.json();
       } else {
+        const textBody = {
+          raw_text: pasteTextArea.value,
+          title: pasteTitleInput.value.trim() || "Хуулийн төсөл",
+          threshold: Number(threshold),
+          use_llm: useLlm,
+          top_k: 2,
+          sector: sector || null
+        };
+        if (selectedModel && selectedModel !== "auto") textBody.llm_model = selectedModel;
+        if (useTwoTierParam) textBody.use_two_tier = useTwoTierParam === "true";
+
         const resp = await apiFetch("/api/v1/drafts/audit/text", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            raw_text: pasteTextArea.value,
-            title: pasteTitleInput.value.trim() || "Хуулийн төсөл",
-            threshold: Number(threshold),
-            use_llm: useLlm,
-            top_k: 2,
-            sector: sector || null
-          })
+          body: JSON.stringify(textBody)
         });
         if (!resp.ok) {
           throw new Error(await extractErrorMessage(resp, "Текст шалгалтын алдаа"));
@@ -727,7 +739,13 @@
     document.getElementById("chip-kg").textContent = kg.length;
     document.getElementById("chip-zzs").textContent = zzs.length;
 
-    document.getElementById("draft-title-label").textContent = report.draft_title ? `Төсөл: ${report.draft_title}` : "";
+    const modelLabel =
+      report.auditor_model_profile ||
+      (findings[0] && findings[0].auditor_model) ||
+      "";
+    document.getElementById("draft-title-label").textContent = report.draft_title
+      ? `Төсөл: ${report.draft_title}${modelLabel ? ` • Модель: ${modelLabel}` : ""}`
+      : "";
 
     const warningBanner = document.getElementById("llm-warning-banner");
     if (warningBanner) {
@@ -1235,6 +1253,13 @@
         v1Sel.value = historyItems[1].id || historyItems[1].job_id || historyItems[1].audit_id || "";
         v2Sel.value = historyItems[0].id || historyItems[0].job_id || historyItems[0].audit_id || "";
       }
+      const mcSel = document.getElementById("model-compare-audit-select");
+      if (mcSel) {
+        mcSel.innerHTML = optionsHtml;
+        if (historyItems.length >= 1) {
+          mcSel.value = historyItems[0].id || historyItems[0].job_id || historyItems[0].audit_id || "";
+        }
+      }
 
       listEl.innerHTML = `
         <div class="data-table-wrap">
@@ -1373,6 +1398,86 @@
   }
 
   document.getElementById("refresh-history-btn").addEventListener("click", loadHistory);
+
+  const modelCompareBtn = document.getElementById("model-compare-btn");
+  if (modelCompareBtn) {
+    modelCompareBtn.addEventListener("click", async () => {
+      const auditSel = document.getElementById("model-compare-audit-select");
+      const out = document.getElementById("model-compare-result");
+      const auditId = auditSel ? auditSel.value : "";
+      const models = Array.from(document.querySelectorAll(".model-compare-cb:checked")).map((cb) => cb.value);
+
+      if (!auditId) {
+        showToast("Харьцуулах төслөө сонгоно уу");
+        return;
+      }
+      if (models.length === 0) {
+        showToast("Дор хаяж 1 AI загвар сонгоно уу");
+        return;
+      }
+
+      modelCompareBtn.disabled = true;
+      out.innerHTML = `<div class="empty-state">⏳ ${models.length} загвараар ижил заалтуудыг зэрэгцүүлэн шалгаж байна (1–3 мин)...</div>`;
+      try {
+        const resp = await apiFetch(`/api/v1/audits/${encodeURIComponent(auditId)}/compare-models`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ models, max_candidates: 30 })
+        });
+        if (!resp.ok) {
+          throw new Error(await extractErrorMessage(resp, "Модель харьцуулалт амжилтгүй боллоо"));
+        }
+        const data = await resp.json();
+        const rows = (data.models || [])
+          .map((m) => {
+            const bt = m.by_type || {};
+            const usage = m.usage || {};
+            const tokStr = `${(usage.prompt_tokens || 0).toLocaleString()} / ${(usage.completion_tokens || 0).toLocaleString()}`;
+            return `
+              <tr>
+                <td><strong>${escapeHtml(m.profile || m.model)}</strong><br /><span style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(m.model)}</span></td>
+                <td>${escapeHtml(m.total_findings)} (HIGH: ${escapeHtml(m.high_severity)}, MED: ${escapeHtml(m.medium_severity)})</td>
+                <td>Д:${escapeHtml(bt.EXACT_DUPLICATE || 0)} · З:${escapeHtml(bt.NORM_CONTRADICTION || 0)} · Ч:${escapeHtml(bt.MANDATE_OVERLAP || 0)} · Н:${escapeHtml(bt.TERM_CONFLICT || 0)}</td>
+                <td>${escapeHtml(m.gaps_detected)}</td>
+                <td>${escapeHtml(m.zzs_proposals_count)}</td>
+                <td>${escapeHtml(m.warnings_count)}</td>
+                <td>${escapeHtml(m.elapsed_s)}s</td>
+                <td style="font-size:0.78rem;">${escapeHtml(tokStr)}</td>
+              </tr>
+            `;
+          })
+          .join("");
+        const cons = data.consensus || {};
+        out.innerHTML = `
+          <div style="margin-bottom:10px; font-size:0.86rem; color:var(--text-muted);">
+            Ижил <strong>${escapeHtml(data.candidate_pairs_count)}</strong> сэжигтэй хос дээр шалгав · Нийт зөвшилцсөн давхардал (Unanimous): <strong>${escapeHtml(cons.unanimous_overlaps || 0)}</strong> · Олонхын зөвшилцөл: <strong>${escapeHtml(cons.majority_overlaps || 0)}</strong>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Модель</th>
+                  <th>Нийт илэрц</th>
+                  <th>Төрлөөр (Д/З/Ч/Н)</th>
+                  <th>Цоорхой</th>
+                  <th>ЗЗС</th>
+                  <th>Анхааруулга</th>
+                  <th>Хугацаа</th>
+                  <th>Токен (In / Out)</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        `;
+        showToast("Модель харьцуулалт дууслаа");
+      } catch (err) {
+        out.innerHTML = `<div class="empty-state">Алдаа: ${escapeHtml(err.message)}</div>`;
+      } finally {
+        modelCompareBtn.disabled = false;
+      }
+    });
+  }
 
   document.getElementById("compare-btn").addEventListener("click", async () => {
     const v1Id = document.getElementById("compare-v1-select").value;

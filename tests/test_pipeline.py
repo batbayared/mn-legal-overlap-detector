@@ -779,3 +779,121 @@ def test_get_single_audit_run_endpoint_owner_admin_and_rbac(tmp_path: Path, monk
     # Different non-admin user gets 403; nonexistent ID gets 404
     assert client.get(f"/api/v1/audits/{audit_id}", headers=rdr_hdr).status_code == 403
     assert client.get("/api/v1/audits/00000000-0000-0000-0000-000000000999", headers=adm_hdr).status_code == 404
+
+
+def test_models_catalog_override_and_compare_models_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+
+    from main import state as app_state
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'model_cmp.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "true")
+    monkeypatch.setenv("DEV_SEED_PASSWORD", "test-pass-123")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-key-at-least-32-bytes")
+    init_runtime()
+
+    called_models: list[str] = []
+
+    async def fake_create(**kwargs):
+        model_id = str(kwargs["model"])
+        called_models.append(model_id)
+        sys_msg = str(kwargs["messages"][0]["content"])
+        user_msg = str(kwargs["messages"][1]["content"])
+        if "Шалгах цоорхойн жагсаалт" in user_msg:
+            content = '{"gaps": []}'
+        elif "baseline_proposals" in user_msg:
+            content = '{"proposals": [{"index": 0, "provision_reference": "5.1", "redraft_proposal": "Зөвшөөрөл, мэдэгдлийн тухай хуульд нийцүүлэх.", "rationale": "ХТтХ 29."}]}'
+        else:
+            is_claude = "claude" in model_id
+            content = json.dumps(
+                {
+                    "overlap_type": "NORM_CONTRADICTION",
+                    "severity": "HIGH" if is_claude else "MEDIUM",
+                    "confidence": 0.94 if is_claude else 0.85,
+                    "violated_law_article": "Зөвшөөрөл, мэдэгдлийн тухай хуулийн 5.2",
+                    "legal_reasoning": f"{model_id}: Хугацааны хэм хэмжээ зөрчилдсөн ({sys_msg[:10]}).",
+                    "suggested_draft_revision": "5.1. Зөвшөөрөл, мэдэгдлийн тухай хуулийн 5.2-т нийцүүлэн мөрдөнө.",
+                },
+                ensure_ascii=False,
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=45),
+        )
+
+    app_state.auditor.api_key = ""
+    app_state.auditor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))  # type: ignore[assignment]
+
+    client = TestClient(app)
+    r_law = client.post("/api/v1/auth/login", json={"username": "analyst", "password": "test-pass-123"})
+    r_rdr = client.post("/api/v1/auth/login", json={"username": "reader", "password": "test-pass-123"})
+    assert r_law.status_code == 200 and r_rdr.status_code == 200
+    law_hdr = {"Authorization": f"Bearer {r_law.json()['access_token']}"}
+    rdr_hdr = {"Authorization": f"Bearer {r_rdr.json()['access_token']}"}
+
+    r_models = client.get("/api/v1/models", headers=law_hdr)
+    assert r_models.status_code == 200
+    model_ids = {m["id"] for m in r_models.json()["models"]}
+    assert {"anthropic/claude-sonnet-4.6", "openai/gpt-5.4", "google/gemini-3.1-pro-preview", "qwen/qwen3-235b-a22b-2507"} <= model_ids
+
+    # Seed active law and audit a draft with per-request llm_model override
+    active_docx = _make_docx_bytes(
+        [
+            "ЗӨВШӨӨРӨЛ, МЭДЭГДЛИЙН ТУХАЙ ХУУЛЬ",
+            "5 дугаар зүйл. Зөвшөөрлийн хугацаа",
+            "5.2. Тусгай зөвшөөрлийн өргөдлийг ажлын 10 өдөрт багтаан шийдвэрлэнэ.",
+        ]
+    )
+    assert (
+        client.post(
+            "/api/v1/laws/ingest/docx",
+            headers=law_hdr,
+            files={"file": ("active.docx", active_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        ).status_code
+        == 200
+    )
+
+    r_txt = client.post(
+        "/api/v1/drafts/audit/text",
+        headers=law_hdr,
+        json={
+            "title": "Туршилтын хууль",
+            "raw_text": "5 дугаар зүйл. Зөвшөөрөл\n5.1. Тусгай зөвшөөрлийн өргөдлийг ажлын 2 өдөрт шийдвэрлэнэ.",
+            "threshold": 0.1,
+            "use_llm": True,
+            "use_reranker": False,
+            "llm_model": "anthropic/claude-sonnet-4.6",
+            "use_two_tier": False,
+        },
+    )
+    assert r_txt.status_code == 200
+    rep = r_txt.json()
+    assert rep["auditor_model_profile"] == "anthropic/claude-sonnet-4.6"
+    assert "anthropic/claude-sonnet-4.6" in called_models
+    audit_id = rep["audit_id"]
+
+    # Reader blocked (403); analyst can run multi-model comparison
+    assert (
+        client.post(
+            f"/api/v1/audits/{audit_id}/compare-models",
+            headers=rdr_hdr,
+            json={"models": ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4"]},
+        ).status_code
+        == 403
+    )
+
+    r_cmp = client.post(
+        f"/api/v1/audits/{audit_id}/compare-models",
+        headers=law_hdr,
+        json={"models": ["anthropic/claude-sonnet-4.6", "openai/gpt-5.4"], "max_candidates": 5},
+    )
+    assert r_cmp.status_code == 200
+    cmp_data = r_cmp.json()
+    assert cmp_data["candidate_pairs_count"] >= 1
+    assert len(cmp_data["models"]) == 2
+    assert cmp_data["consensus"]["unanimous_overlaps"] >= 1
+    assert "openai/gpt-5.4" in called_models
