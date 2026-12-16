@@ -19,9 +19,11 @@ PRELIMINARY_DISCLAIMER_MN = (
 )
 
 KHTTKH_SOURCE_URL = "https://legalinfo.mn/mn/detail?lawId=11119"
+ZEKH_SOURCE_URL = "https://legalinfo.mn/mn/detail?lawId=11259"
 
 VERIFIED_LEGALINFO_URLS: dict[str, str] = {
     "хууль тогтоомжийн тухай хууль": "https://legalinfo.mn/mn/detail?lawId=11119",
+    "захиргааны ерөнхий хууль": "https://legalinfo.mn/mn/detail?lawId=11259",
     "байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль": "https://legalinfo.mn/mn/detail?lawId=8665",
     "зөвшөөрөл, мэдэгдлийн тухай хууль": "https://legalinfo.mn/mn/detail?lawId=16530780109311",
     "зөвшөөрлийн тухай хууль": "https://legalinfo.mn/mn/detail?lawId=16530780109311",
@@ -88,10 +90,12 @@ def _extract_parent_law_norm(draft_title: str) -> str:
 
 
 def _legal_basis_url_for(legal_basis: str) -> str:
-    """Return KHTTKH_SOURCE_URL only when legal_basis explicitly cites Хууль тогтоомжийн тухай хууль."""
+    """Return verified official URL when legal_basis cites ХТтХ or ЗЕХ."""
     low = (legal_basis or "").lower()
     if "хууль тогтоомжийн тухай хуул" in low or "хттх" in low:
         return KHTTKH_SOURCE_URL
+    if "захиргааны ерөнхий хуул" in low or "зех" in low:
+        return ZEKH_SOURCE_URL
     return ""
 
 
@@ -111,6 +115,7 @@ class LegalGapFinding:
     source_url: str = KHTTKH_SOURCE_URL
     legal_basis_url: str = KHTTKH_SOURCE_URL
     matched_act_url: str = ""
+    criterion_code: str = ""
 
     def to_dict(self) -> dict[str, str]:
         """Serialize gap finding to dictionary."""
@@ -127,6 +132,7 @@ class LegalGapFinding:
             "disclaimer": self.disclaimer,
             "verbatim_source_text": self.verbatim_source_text,
             "source_url": self.source_url,
+            "criterion_code": self.criterion_code,
         }
 
 
@@ -291,7 +297,15 @@ class LegalGapDetector:
             parts.append(full_text)
         return "\n".join(parts)
 
-    def analyze(self, parsed: ParsedActResult, full_text: str = "") -> list[LegalGapFinding]:
+    def analyze(
+        self,
+        parsed: ParsedActResult,
+        full_text: str = "",
+        *,
+        include_methodology: bool = False,
+        document_type: str = "auto",
+        store: Any = None,
+    ) -> list[LegalGapFinding]:
         """Run deterministic Mongolian legislative gap checks against ХТтХ requirements."""
         combined = self._combined_text(parsed, full_text)
         body_only = self._body_text(parsed, full_text)
@@ -333,6 +347,7 @@ class LegalGapDetector:
                         source_url=basis_url,
                         legal_basis_url=basis_url,
                         matched_act_url="",
+                        criterion_code="ХТтХ-29 / ХЗДХС-84-7.3.6",
                     )
                 )
 
@@ -381,6 +396,7 @@ class LegalGapDetector:
                         source_url=basis_url,
                         legal_basis_url=basis_url,
                         matched_act_url="",
+                        criterion_code="ХТтХ-29 / ХЗДХС-84-3.1.3.б-3",
                     )
                 )
 
@@ -441,6 +457,7 @@ class LegalGapDetector:
                         source_url=basis_url,
                         legal_basis_url=basis_url,
                         matched_act_url="",
+                        criterion_code="ХТтХ-30 / ХЗДХС-84-Дэд акт",
                     )
                 )
             elif not has_any_rulemaking:
@@ -469,6 +486,7 @@ class LegalGapDetector:
                         source_url=basis_url,
                         legal_basis_url=basis_url,
                         matched_act_url="",
+                        criterion_code="ХТтХ-30 / ХЗДХС-84-Дэд акт",
                     )
                 )
 
@@ -517,6 +535,7 @@ class LegalGapDetector:
                     source_url=basis_url,
                     legal_basis_url=basis_url,
                     matched_act_url="",
+                    criterion_code="ХТтХ-31 / ХЗДХС-84-Шилжилт",
                 )
             )
 
@@ -583,20 +602,65 @@ class LegalGapDetector:
                     source_url=matched_url or basis_url,
                     legal_basis_url=basis_url,
                     matched_act_url=matched_url,
+                    criterion_code="ХТтХ-30 / ХЗДХС-84-Дагалдах хууль",
                 )
             )
 
+        if include_methodology:
+            from ai.methodology_analyzer import MethodologyAnalyzer
+
+            method_gaps = MethodologyAnalyzer().analyze_gaps(
+                parsed,
+                full_text=full_text,
+                document_type=document_type,
+                store=store,
+            )
+            seen = {(f.gap_type, f.missing_element) for f in findings}
+            for mg in method_gaps:
+                key = (mg.gap_type, mg.missing_element)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(mg)
+
         return findings
+
+    def analyze_methodology(
+        self,
+        parsed: ParsedActResult,
+        full_text: str = "",
+        document_type: str = "auto",
+        store: Any = None,
+        findings: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Compute deterministic v2.1 5D matrix, 7.3.6 mapping, delegated acts, and subordinate check."""
+        from ai.methodology_analyzer import MethodologyAnalyzer
+
+        return MethodologyAnalyzer().build_methodology_analysis(
+            parsed,
+            full_text=full_text,
+            document_type=document_type,
+            store=store,
+            findings=findings,
+        )
 
     async def analyze_with_llm(
         self,
         parsed: ParsedActResult,
         auditor: Any = None,
-        max_items: int = 5,
+        max_items: int = 12,
         full_text: str = "",
+        document_type: str = "auto",
+        store: Any = None,
+        include_methodology: bool = True,
     ) -> tuple[list[dict[str, str]], list[str]]:
         """Validate candidate gaps and enrich missing-clause explanations via fast LLM."""
-        base_findings = self.analyze(parsed, full_text=full_text)
+        base_findings = self.analyze(
+            parsed,
+            full_text=full_text,
+            include_methodology=include_methodology,
+            document_type=document_type,
+            store=store,
+        )
         warnings: list[str] = []
         if not base_findings:
             return ([], warnings)
@@ -694,10 +758,10 @@ class LegalGapDetector:
             provisions_text = full_text[:12000]
 
         system_prompt = (
-            "Та бол Монгол Улсын УИХ-ын Тамгын газрын хуулийн төслийн бүтцийн шинжээч юм. "
-            "Өгөгдсөн хуулийн төслийн бүх холбогдох зүйл заалтад тулгуурлан урьдчилсан цоорхой (gap) жагсаалтыг "
-            "шалгаж, ХТтХ 16.3, 28.3, 28.8.6, 29, 30 дугаар зүйлд нийцүүлэн тайлбар ба зөвлөмжийг "
-            "оновчтой тодотгоно уу.\n"
+            "Та бол Монгол Улсын УИХ-ын Тамгын газрын хуулийн төсөл ба эрх зүйн актын бүтцийн шинжээч юм. "
+            "Өгөгдсөн баримтын бүх холбогдох зүйл заалтад тулгуурлан урьдчилсан цоорхой/хийдэл (gap) жагсаалтыг "
+            "шалгаж, ХТтХ 16.3, 28.3, 28.8.6, 29, 30 дугаар зүйл болон Захиргааны ерөнхий хуулийн 40.2.3, 40.3, "
+            "ХЗДХС-84 шалгууруудад нийцүүлэн тайлбар ба зөвлөмжийг оновчтой тодотгоно уу.\n"
             "Шалгах хатуу дүрэм:\n"
             "- Төслийн БҮХ зүйлийг уялдуулж шалга: хэрэв нэг зүйлд (ж.нь 12.1.2) дурдсан дүрэм, журам, аргачлалыг "
             "батлах эрх хэмжээг өөр зүйлд (ж.нь 8.1.1-д «Засгийн газар / сайд / төрийн захиргааны төв байгууллага "
@@ -706,9 +770,14 @@ class LegalGapDetector:
             "- Харин шинэ зөвшөөрөл, хураамж, хариуцлага тогтоох эсхүл өөр хүчин төгөлдөр хуультай шууд холбогдох "
             "атлаа уг хуулийн төсөлд дагалдах нэмэлт, өөрчлөлтийн зүйл огт байхгүй бол "
             'MISSING_COMPANION_AMENDMENT-ийг "is_valid": true гэж үлдээ.\n'
+            "- BROKEN_OR_REPEALED_CITATION, UNSANCTIONED_PROHIBITION (7.3.6 ба тэгш бус хариуцлага), "
+            "MISSING_ME_MECHANISM, DECLARATORY_NO_PROCEDURE, MISSING_FUNDING_MECHANISM, "
+            "AUTHORITY_TYPE_MISCLASSIFICATION, AMBIGUOUS_DRAFTING, MISSING_DELEGATION_BASIS (ЗЕХ 40.2.3) зэрэг "
+            "v2.1 арга зүйн илэрцүүдийг эх бичвэрт бодитоор тусгагдсан бол хэвээр баталгаажуулж, эсрэг заалт нь "
+            "өөр зүйлд тодорхой байвал тайлбартайгаар хас.\n"
             "- Зөвхөн JSON объект буцаана уу: "
-            '{"gaps": [{"gap_type": "...", "is_valid": true, "severity": "HIGH|MEDIUM|LOW", '
-            '"title": "...", "description": "...", "recommendation": "..."}]}'
+            '{"gaps": [{"gap_type": "...", "title": "...", "is_valid": true, "severity": "HIGH|MEDIUM|LOW", '
+            '"description": "...", "recommendation": "..."}]}'
         )
         user_prompt = (
             f"Хуулийн төслийн нэр: {parsed.title}\n"
@@ -744,11 +813,17 @@ class LegalGapDetector:
                 if not isinstance(llm_gaps, list):
                     raise ValueError("LLM gap response missing 'gaps' list")
 
+                by_key = {
+                    (str(item.get("gap_type") or ""), str(item.get("title") or "")): item
+                    for item in llm_gaps
+                    if isinstance(item, dict)
+                }
                 by_type = {str(item.get("gap_type") or ""): item for item in llm_gaps if isinstance(item, dict)}
                 refined: list[dict[str, str]] = []
                 for base_item in result_dicts:
                     gtype = base_item["gap_type"]
-                    update = by_type.get(gtype)
+                    gtitle = base_item.get("title", "")
+                    update = by_key.get((gtype, gtitle)) or by_type.get(gtype)
                     if update is None:
                         refined.append(base_item)
                         continue

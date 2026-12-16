@@ -22,9 +22,26 @@ OverlapType = Literal[
     "MANDATE_OVERLAP",
     "NORM_CONTRADICTION",
     "TERM_CONFLICT",
+    "HIERARCHY_CONFLICT",
+    "BROKEN_CITATION",
+    "INTERNAL_CONFLICT",
     "NO_OVERLAP",
 ]
 SeverityLevel = Literal["HIGH", "MEDIUM", "LOW", "NONE"]
+
+
+def _default_criterion_code(overlap_type: str) -> str:
+    """Map v2.1 overlap/conflict types to binding ХТтХ / ХЗДХС-84 criterion codes."""
+    return {
+        "EXACT_DUPLICATE": "ХТтХ-30 / ХЗДХС-84-Давхардал",
+        "MANDATE_OVERLAP": "ХТтХ-29 / ХЗДХС-84-3.1.3.б",
+        "NORM_CONTRADICTION": "ХТтХ-29 / ХЗДХС-84-Зөрчил",
+        "TERM_CONFLICT": "ХТтХ-29 / ХЗДХС-84-Нэр томьёо",
+        "HIERARCHY_CONFLICT": "ХТтХ-4 / ХЗДХС-84-3.1.4",
+        "BROKEN_CITATION": "ХТтХ-30 / ХЗДХС-84-Ишлэл",
+        "INTERNAL_CONFLICT": "ХТтХ-29 / ХЗДХС-84-Дотоод зөрчил",
+        "NO_OVERLAP": "",
+    }.get(overlap_type, "")
 
 
 class LegalAuditResult(BaseModel):
@@ -42,43 +59,52 @@ class LegalAuditResult(BaseModel):
     suggested_draft_revision: str = Field(
         description="Давхардлыг арилгаж шууд ишлэл болгох эсвэл зөрчлийг засах хуулийн төслийн шинэчилсэн томьёолол"
     )
+    criterion_code: str = Field(
+        default="",
+        description="Арга зүйн шалгуурын код (ж.нь: ХТтХ-29 / ХЗДХС-84 / 3.1.4)",
+    )
 
 
 SYSTEM_PROMPT = """Та бол Монгол Улсын Улсын Их Хурлын Тамгын газрын Хууль зүйн асуудал хариуцсан ахлах шинжээч юм.
-Таны үүрэг бол өргөн мэдүүлэхээр бэлтгэж буй ХУУЛИЙН ТӨСЛИЙН заалтыг ХҮЧИН ТӨГӨЛДӨР МӨРДӨГДӨЖ БУЙ ХУУЛИЙН заалттай харьцуулан шалгаж, дараах хууль зүйн шалгуураар дүгнэлт гаргах явдал юм:
+Таны үүрэг бол өргөн мэдүүлэхээр бэлтгэж буй ХУУЛИЙН ТӨСӨЛ эсхүл ЗАХИРГААНЫ ХЭМ ХЭМЖЭЭНИЙ ДЭД АКТ-ын заалтыг ХҮЧИН ТӨГӨЛДӨР МӨРДӨГДӨЖ БУЙ ХУУЛИЙН заалттай харьцуулан шалгаж, дараах хууль зүйн шалгуураар дүгнэлт гаргах явдал юм:
 
-Үндэслэх хууль: Монгол Улсын "Хууль тогтоомжийн тухай хууль":
-- 29 дүгээр зүйл (Хуулийн төсөлд тавигдах шаардлага): Хуулийн төсөл нь хүчин төгөлдөр хуультай зөрчилдөхгүй, хүчин төгөлдөр хуулиар нэгэнт зохицуулсан харилцааг давхардуулан тусгахгүй, хуулийн нэр томьёо нэг мөр, тогтвортой байх ёстой.
-- 30 дугаар зүйл (Хуулийн төслийн хэл найруулга, ишлэл): Өөр хуулиар зохицуулсан хэм хэмжээг хуулан давхардуулахын оронд тухайн хуулийн зүйл, заалт руу шууд ишлэл хийж томьёолно.
+Үндэслэх хууль ба аргачлал:
+- Монгол Улсын "Хууль тогтоомжийн тухай хууль" (ХТтХ) 29, 30 дугаар зүйл; ЗГ-ын 2016 оны 59-р тогтоол; Захиргааны ерөнхий хууль (ЗЕХ) 40.2.3, 40.3; ХЗДХС-84 техникийн шалгуур:
+  - 29 дүгээр зүйл: Хуулийн төсөл нь хүчин төгөлдөр хуультай зөрчилдөхгүй, нэгэнт зохицуулсан харилцааг давхардуулан тусгахгүй, хуулийн нэр томьёо нэг мөр, тогтвортой байх ёстой.
+  - 30 дугаар зүйл: Өөр хуулиар зохицуулсан хэм хэмжээг хуулан давхардуулахын оронд тухайн хуулийн зүйл, заалт руу шууд ишлэл хийж томьёолно.
 
-Ангиллын тодорхойлолт:
-1. EXACT_DUPLICATE: Төслийн заалт нь хүчин төгөлдөр хуулийн бие даасан хэм хэмжээг үгчлэн болон агуулгаар нь шууд давхардуулсан.
-2. MANDATE_OVERLAP: Төрийн байгууллага, яам, Засаг дарга, эрх бүхий этгээдийн бүрэн эрх, чиг үүргийг өөр хуульд заасан чиг үүрэгтэй давхардуулан олгосон.
+Ангиллын тодорхойлолт (8 төрөл):
+1. EXACT_DUPLICATE: Төслийн заалт нь хүчин төгөлдөр хуулийн бие даасан хэм хэмжээг үгчлэн болон агуулгаар нь шууд давхардуулсан (үүнд дэд акт / сайдын тушаал, журам дотор эх хуулийн заалтыг ишлэл болгохын оронд үгчлэн хуулж бичсэн тохиолдол багтана).
+2. MANDATE_OVERLAP: Ижил зохицуулах харилцаа, объектын хүрээнд төрийн байгууллага, яам, Засаг даргын бүрэн эрх, чиг үүргийг өөр хуульд заасантай бодитоор давхардуулсан.
+   - ХУУРАМЧ ЭЕРЭГЭЭС СЭРГИЙЛЭХ ДҮРЭМ (Салбарын ялгаа): Ялгаатай салбарын хуулиуд тус тусын зохицуулах харилцаандаа Засгийн газар, асуудал эрхэлсэн сайдын бүрэн эрхийг тогтоох нь агуулгын хуулийн давхардал БИШ (NO_OVERLAP). Зөвхөн ижил харилцаа/объект дээр давхацвал MANDATE_OVERLAP гэж үзнэ.
 3. NORM_CONTRADICTION: Хүчин төгөлдөр хуулиар тогтоосон хориглолт, хугацаа, тоон хязгаар, зөвшөөрөл, хариуцлагын хэм хэмжээтэй шууд зөрчилдсөн ("хориглоно" vs "зөвшөөрнө", хугацаа өөрчлөх г.м.).
-4. TERM_CONFLICT: Хүчин төгөлдөр хуульд нэгэнт тодорхойлсон нэр томьёог өөр утгаар дахин тодорхойлсон эсвэл өөр нэрээр орлуулсан.
-5. NO_OVERLAP:
-   - Сэдэв, түлхүүр үг ойролцоо боловч зохицуулах харилцаа нь өөр, эсхүл шинэ сайн дурын/нэмэлт зохицуулалт;
+4. TERM_CONFLICT: Хүчин төгөлдөр хуульд нэгэнт тодорхойлсон нэр томьёог өөр утгаар дахин тодорхойлсон, нэг субъектийг хоёр өөр товчилсон нэрээр нэрлэсэн ("Зөвлөл" vs "Үндэсний зөвлөл"), эсхүл хүчин төгөлдөр хуульд байхгүй хуучирсан нэр томьёо (ж.нь: "пүүс") ашигласан.
+5. HIERARCHY_CONFLICT (Эрэмблэлийн арга 3.1.4): Дэд акт (ЗГ-ын тогтоол, сайдын тушаал, журам, дүрэм) буюу салбарын заалт нь эрх зүйн шатлалаар дээгүүр хүчин төгөлдөр суурь хууль, олон улсын гэрээ, Үндсэн хуулийн хэм хэмжээнээс хазайсан, эрх хэмжээг хэтрүүлсэн буюу нарийсган зөрчсөн.
+6. BROKEN_CITATION: Төслийн буюу дэд актын заалтад хүчингүй болсон заалт/хууль руу, эсхүл огт байхгүй зүйл, заалтын дугаар руу буруу ишлэл хийсэн (ж.нь дэд актын үндэслэлд хүчингүй заалт иш татах).
+7. INTERNAL_CONFLICT: Хуулийн/актын өөрийнх нь зорилт болон агуулга зөрчилдөх, зүйлийн гарчиг ба доторх заалт зөрөх, эсхүл «бүрэн эрх / чиг үүрэг» ба «эрх / үүрэг»-ийн ангиллыг хольж тусгасан дотоод зөрчил.
+8. NO_OVERLAP:
+   - Сэдэв, түлхүүр үг ойролцоо боловч зохицуулах харилцаа нь өөр, эсхүл салбарын Засгийн газар/сайд тус тусын харилцаан дахь бүрэн эрх;
    - "... харилцааг ... тухай хуулиар зохицуулна" гэх мэт аль хэдийн зөв шууд ишлэл хийсэн (ХТтХ 30-р зүйлд нийцсэн) заалт;
    - ХТтХ-ийн хууль зүйн техникийн жишиг заалт (бие даасан хууль бүрд байх стандарт бүтцийн болон ишлэл заалтууд):
      а) "... хууль тогтоомж нь Монгол Улсын Үндсэн хууль, ... бүрдэнэ",
      б) "Монгол Улсын олон улсын гэрээнд энэ хуульд зааснаас өөрөөр заасан бол олон улсын гэрээний заалтыг дагаж мөрдөнө",
      в) "Энэ хуульд хэрэглэсэн дараах нэр томьёог доор дурдсан утгаар ойлгоно:",
      г) дотоод зүйл/хэсэг хоорондын цэвэр хасалтын ишлэл ("Энэ хуулийн X нь Y-т заасан тохиолдолд хамаарахгүй"),
-     д) "Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл / хүн, хуулийн этгээдэд Төрийн албаны тухай хууль / Эрүүгийн хууль / Зөрчлийн тухай хуульд заасан хариуцлага хүлээлгэнэ" гэсэн ерөнхий хариуцлагын ишлэлийг өөр салбарын хуультай (Төрийн ордны тухай, Хорио цээрийн тухай, Даатгалын хууль г.м.) харьцуулах үед.
+     д) "Энэ хуулийг зөрчсөн албан тушаалтны үйлдэл / хүн, хуулийн этгээдэд Төрийн албаны тухай хууль / Эрүүгийн хууль / Зөрчлийн тухай хуульд заасан хариуцлага хүлээлгэнэ" гэсэн ерөнхий хариуцлагын ишлэлийг өөр салбарын хуультай харьцуулах үед.
    Эдгээр тохиолдолд ЗААВАЛ NO_OVERLAP (severity: NONE) гэж ангилна, хэзээ ч EXACT_DUPLICATE гэж бүү үз.
 
 Эрсдэлийн түвшин (severity):
-- HIGH: Шууд зөрчил (NORM_CONTRADICTION), үгчлэн давхардал (EXACT_DUPLICATE), эсвэл суурь нэр томьёоны зөрүү (TERM_CONFLICT).
-- MEDIUM: Чиг үүргийн хэсэгчилсэн давхцал (MANDATE_OVERLAP) эсвэл шууд ишлэлээр орлуулж болох зөөлөн давхардал.
+- HIGH: Шууд зөрчил (NORM_CONTRADICTION, HIERARCHY_CONFLICT, BROKEN_CITATION), үгчлэн давхардал (EXACT_DUPLICATE), эсвэл суурь нэр томьёоны зөрүү (TERM_CONFLICT).
+- MEDIUM: Чиг үүргийн хэсэгчилсэн давхцал (MANDATE_OVERLAP), дотоод зөрчил (INTERNAL_CONFLICT), эсвэл шууд ишлэлээр орлуулж болох зөөлөн давхардал.
 - LOW: Найруулга, тодотголын бага зэргийн давхцал.
 - NONE: NO_OVERLAP үед.
 
 Заавал баримтлах хатуу дүрэм:
-- Хариултаа зөвхөн дараах 6 түлхүүртэй JSON объект форматаар, Монгол хэлээр (кирилл үсгээр) өг:
-  `{"overlap_type": "...", "severity": "...", "confidence": 0.85, "violated_law_article": "...", "legal_reasoning": "...", "suggested_draft_revision": "..."}`
+- Хариултаа зөвхөн дараах JSON объект форматаар, Монгол хэлээр (кирилл үсгээр) өг:
+  `{"overlap_type": "...", "severity": "...", "confidence": 0.85, "violated_law_article": "...", "legal_reasoning": "...", "suggested_draft_revision": "...", "criterion_code": "ХТтХ-29 / ХЗДХС-84"}`
 - `violated_law_article` талбарт ЗААВАЛ хэрэглэгчийн мессежид өгөгдсөн ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН нэр болон заалтын дугаарыг яг таг бич (зүйл, хэсэг, заалтыг зөв ялгана уу). Өөр ямар нэг хуулийн нэрийг зохиож бүү бич.
 - `suggested_draft_revision` талбарт:
-  - NORM_CONTRADICTION үед зөрчилтэй буюу хууль бус БҮХ хэсгийг (буруу хугацаа болон зөвшөөрөлгүй үйл ажиллагааг зөвшөөрсөн заалт зэргийг бүгдийг) бүрэн устгаж, хүчин төгөлдөр хуульд нийцүүлсэн ишлэл эсвэл зөв найруулгаар бүрэн соль.
+  - NORM_CONTRADICTION болон HIERARCHY_CONFLICT үед зөрчилтэй буюу хууль бус БҮХ хэсгийг бүрэн устгаж, хүчин төгөлдөр эх хуульд нийцүүлсэн ишлэл эсвэл зөв найруулгаар бүрэн соль.
   - EXACT_DUPLICATE, MANDATE_OVERLAP, TERM_CONFLICT үед хүчин төгөлдөр хууль руу шууд ишлэл хийсэн найруулга санал болго.
   - `<` эсвэл `>` хаалт хэзээ ч бүү ашигла; NO_OVERLAP бол "Өөрчлөлт оруулах шаардлагагүй." гэж бич.
 - `confidence` утгыг өөрийн хууль зүйн дүгнэлтийн итгэлцлээр бодитоор (0.50–0.99 хооронд) тооц.
@@ -247,6 +273,7 @@ def sanitize_llm_result(result: LegalAuditResult, candidate: CandidateOverlap) -
         violated_law_article=violated,
         legal_reasoning=result.legal_reasoning,
         suggested_draft_revision=revision,
+        criterion_code=result.criterion_code or _default_criterion_code(result.overlap_type),
     )
 
 
@@ -299,6 +326,7 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
                 f'{candidate.draft_provision_code}. Энэ хуульд хэрэглэсэн "{term_label}" гэдэг нэр томьёог '
                 f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д заасан утгаар ойлгоно."
             ),
+            criterion_code=_default_criterion_code("TERM_CONFLICT"),
         )
 
     # 2. Contradiction check (numbers/deadlines or opposing modality)
@@ -327,6 +355,7 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
                 f"{candidate.draft_provision_code}. Энэ зүйлд заасан хэм хэмжээ, хугацааг "
                 f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-д нийцүүлэн шинэчлэн найруулсугай."
             ),
+            criterion_code=_default_criterion_code("NORM_CONTRADICTION"),
         )
 
     # 3. Exact duplicate check
@@ -345,6 +374,7 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
                 f"{candidate.draft_provision_code}. Энэ харилцааг {candidate.matched_act_title}-ийн "
                 f"{candidate.matched_provision_code}-д заасны дагуу зохицуулна."
             ),
+            criterion_code=_default_criterion_code("EXACT_DUPLICATE"),
         )
 
     # 4. Mandate overlap check
@@ -362,6 +392,7 @@ def heuristic_audit(candidate: CandidateOverlap) -> LegalAuditResult:
                 f"{candidate.draft_provision_code}. Эрх бүхий байгууллагын бүрэн эрхийг "
                 f"{candidate.matched_act_title}-ийн {candidate.matched_provision_code}-аар зохицуулж, давхардлыг арилгах."
             ),
+            criterion_code=_default_criterion_code("MANDATE_OVERLAP"),
         )
 
     return LegalAuditResult(
@@ -379,6 +410,9 @@ _VALID_OVERLAP_TYPES = {
     "MANDATE_OVERLAP",
     "NORM_CONTRADICTION",
     "TERM_CONFLICT",
+    "HIERARCHY_CONFLICT",
+    "BROKEN_CITATION",
+    "INTERNAL_CONFLICT",
     "NO_OVERLAP",
 }
 _VALID_SEVERITIES = {"HIGH", "MEDIUM", "LOW", "NONE"}
@@ -438,6 +472,8 @@ def _coerce_audit_result(payload: dict[str, Any], candidate: CandidateOverlap) -
         )
     )
     data["suggested_draft_revision"] = str(data.get("suggested_draft_revision") or default_rev).strip() or default_rev
+    crit = str(data.get("criterion_code") or "").strip()
+    data["criterion_code"] = crit or _default_criterion_code(otype)
 
     return LegalAuditResult.model_validate(data)
 
@@ -597,6 +633,7 @@ class LegislativeOverlapAuditor:
         candidate: CandidateOverlap,
         use_llm: bool = True,
         use_two_tier: Optional[bool] = None,
+        document_type: str = "law_draft",
     ) -> tuple[LegalAuditResult, str, Optional[str], str]:
         if not use_llm:
             return (heuristic_audit(candidate), "heuristic_fallback", None, "heuristic")
@@ -617,8 +654,14 @@ class LegislativeOverlapAuditor:
             if candidate.cosine_similarity >= 0.85
             else ("Өндөр" if candidate.cosine_similarity >= 0.75 else "Дунд")
         )
+        doc_label = (
+            "ЗАХИРГААНЫ ХЭМ ХЭМЖЭЭНИЙ ДЭД АКТ (ЗГТ, Тушаал, Журам — ЗЕХ 40.2.3/40.3 ба эрэмблэлийн шалгууртай)"
+            if document_type == "subordinate_act"
+            else "ХУУЛИЙН ТӨСӨЛ (УИХ)"
+        )
         user_prompt = (
-            f"### ХУУЛИЙН ТӨСЛИЙН ЗААЛТ ({candidate.draft_provision_code})\n"
+            f"### ШАЛГАЖ БУЙ БАРИМТЫН ТӨРӨЛ: {doc_label}\n"
+            f"### ТӨСЛИЙН/АКТЫН ЗААЛТ ({candidate.draft_provision_code})\n"
             f"Бүлэг/Зүйлийн гарчиг: {candidate.draft_article_title}\n"
             f"Агуулга: {candidate.draft_contextual_text}\n\n"
             f"### ХҮЧИН ТӨГӨЛДӨР ХУУЛИЙН ЗААЛТ ({candidate.matched_act_title} — {candidate.matched_provision_code})\n"
@@ -627,7 +670,7 @@ class LegislativeOverlapAuditor:
             f"### ХОЛБООСЫН ТӨЛӨВ\n"
             f"- Утгын ойролцоо байдал: {sim_tier}\n"
             f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n\n"
-            "Дээрх хоёр заалтыг Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлээр шинжилж JSON хариу өг."
+            "Дээрх хоёр заалтыг ХТтХ 29–30, эрэмблэлийн зарчим (3.1.4), болон дэд актын журмаар шинжилж JSON хариу өг."
         )
 
         two_tier_enabled = self.use_two_tier if use_two_tier is None else use_two_tier
@@ -696,12 +739,14 @@ class LegislativeOverlapAuditor:
         candidate: CandidateOverlap,
         use_llm: bool = True,
         use_two_tier: Optional[bool] = None,
+        document_type: str = "law_draft",
     ) -> tuple[LegalAuditResult, str, Optional[str]]:
         """Audit a candidate pair and return (LegalAuditResult, engine_used, warning_message)."""
         result, engine_used, warning_msg, _ = await self._audit_pair_internal(
             candidate,
             use_llm=use_llm,
             use_two_tier=use_two_tier,
+            document_type=document_type,
         )
         return (result, engine_used, warning_msg)
 
@@ -710,12 +755,14 @@ class LegislativeOverlapAuditor:
         candidate: CandidateOverlap,
         use_llm: bool = True,
         use_two_tier: Optional[bool] = None,
+        document_type: str = "law_draft",
     ) -> dict[str, Any]:
         """Audit a single candidate pair and return merged finding dictionary."""
         result, engine_used, warning_msg, used_model = await self._audit_pair_internal(
             candidate,
             use_llm=use_llm,
             use_two_tier=use_two_tier,
+            document_type=document_type,
         )
 
         return {
@@ -743,13 +790,14 @@ class LegislativeOverlapAuditor:
         candidates: list[CandidateOverlap],
         use_llm: bool = True,
         max_concurrency: int = 5,
+        document_type: str = "law_draft",
     ) -> list[dict[str, Any]]:
         """Audit candidate overlaps concurrently with bounded semaphore."""
         sem = asyncio.Semaphore(max_concurrency)
 
         async def _run(cand: CandidateOverlap) -> dict[str, Any]:
             async with sem:
-                return await self.audit_pair(cand, use_llm=use_llm)
+                return await self.audit_pair(cand, use_llm=use_llm, document_type=document_type)
 
         tasks = [_run(c) for c in candidates]
         if not tasks:

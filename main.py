@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from slowapi.util import get_remote_address
 
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
 from ai.kg_analyzer import KnowledgeGraphAnalyzer
+from ai.methodology_analyzer import detect_document_type
 from ai.reranker import CandidateReranker
 from ai.runtime_provider import AIRuntimeConfig, resolve_ai_runtime
 from ai.zzs_generator import ZZSCompanionGenerator
@@ -188,6 +190,7 @@ class TextAuditRequest(BaseModel):
     save_findings: bool = True
     llm_model: Optional[str] = None
     use_two_tier: Optional[bool] = None
+    document_type: str = Field(default="auto", description="Баримтын төрөл: auto | law_draft | subordinate_act")
 
 
 class ModelCompareRequest(BaseModel):
@@ -573,6 +576,7 @@ async def _run_audit_pipeline(
     exclude_law_id: Optional[str] = None,
     llm_model: Optional[str] = None,
     use_two_tier: Optional[bool] = None,
+    document_type: str = "auto",
 ) -> dict[str, Any]:
     parsed = await asyncio.to_thread(state.parser.parse, cleaned.clean_text, cleaned.title)
     if getattr(cleaned, "amendments", None):
@@ -582,6 +586,8 @@ async def _run_audit_pipeline(
             status_code=422,
             detail="Хуулийн төслөөс бүтэцлэгдсэн зүйл, заалт олдсонгүй. Дугаарлалтыг шалгана уу.",
         )
+
+    resolved_doc_type = detect_document_type(parsed.title, cleaned.clean_text, requested=document_type)
 
     draft_embeddings = await asyncio.to_thread(
         state.embedder.embed_texts,
@@ -655,11 +661,20 @@ async def _run_audit_pipeline(
         rerank_stats_dict = asdict(rerank_stats)
 
     active_auditor = _resolve_request_auditor(llm_model=llm_model, use_two_tier=use_two_tier)
-    raw_findings = await active_auditor.audit_candidates(
-        candidates,
-        use_llm=use_llm,
-        max_concurrency=5,
-    )
+    audit_sig = inspect.signature(active_auditor.audit_candidates)
+    if "document_type" in audit_sig.parameters:
+        raw_findings = await active_auditor.audit_candidates(
+            candidates,
+            use_llm=use_llm,
+            max_concurrency=5,
+            document_type=resolved_doc_type,
+        )
+    else:
+        raw_findings = await active_auditor.audit_candidates(
+            candidates,
+            use_llm=use_llm,
+            max_concurrency=5,
+        )
 
     llm_warnings: list[str] = []
     for item in raw_findings:
@@ -708,13 +723,32 @@ async def _run_audit_pipeline(
             parsed,
             auditor=active_auditor,
             full_text=cleaned.clean_text,
+            document_type=resolved_doc_type,
+            store=state.store,
+            include_methodology=True,
         )
         for w in gap_warnings:
             if w not in llm_warnings:
                 llm_warnings.append(w)
     else:
-        gaps_objs = await asyncio.to_thread(state.gap_detector.analyze, parsed, cleaned.clean_text)
+        gaps_objs = await asyncio.to_thread(
+            state.gap_detector.analyze,
+            parsed,
+            cleaned.clean_text,
+            include_methodology=True,
+            document_type=resolved_doc_type,
+            store=state.store,
+        )
         gaps_dicts = [asdict(g) for g in gaps_objs]
+
+    methodology_analysis = await asyncio.to_thread(
+        state.gap_detector.analyze_methodology,
+        parsed,
+        cleaned.clean_text,
+        resolved_doc_type,
+        state.store,
+        deduped,
+    )
 
     def _load_kg_acts() -> list[dict[str, Any]]:
         if hasattr(state.store, "list_kg_graph_for_active_acts"):
@@ -759,15 +793,26 @@ async def _run_audit_pipeline(
         "mandate_overlap": sum(1 for f in deduped if f["overlap_type"] == "MANDATE_OVERLAP"),
         "norm_contradiction": sum(1 for f in deduped if f["overlap_type"] == "NORM_CONTRADICTION"),
         "term_conflict": sum(1 for f in deduped if f["overlap_type"] == "TERM_CONFLICT"),
+        "hierarchy_conflict": sum(1 for f in deduped if f["overlap_type"] == "HIERARCHY_CONFLICT"),
+        "broken_citation": sum(1 for f in deduped if f["overlap_type"] == "BROKEN_CITATION"),
+        "internal_conflict": sum(1 for f in deduped if f["overlap_type"] == "INTERNAL_CONFLICT"),
         "gaps_detected": len(gaps_dicts),
         "kg_insights_count": len(kg_dicts),
         "zzs_proposals_count": len(zzs_dicts),
+        "methodology_matrix_score": methodology_analysis.get("matrix_score_pct", 0.0),
+        "unsanctioned_prohibitions": sum(
+            1
+            for r in (methodology_analysis.get("prohibition_sanction_matrix") or [])
+            if r.get("mapping_status") == "unsanctioned"
+        ),
+        "delegated_acts_count": len(methodology_analysis.get("delegated_acts") or []),
     }
 
     audit_id = draft_act_id or str(uuid.uuid4())
     report = {
         "audit_id": audit_id,
         "draft_title": parsed.title,
+        "document_type": resolved_doc_type,
         "filename": filename,
         "threshold": threshold,
         "use_llm": use_llm,
@@ -784,6 +829,7 @@ async def _run_audit_pipeline(
         "gaps": gaps_dicts,
         "kg_insights": kg_dicts,
         "zzs_proposals": zzs_dicts,
+        "methodology_analysis": methodology_analysis,
         "user_id": user.id if user else None,
         "username": user.username if user else None,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1198,6 +1244,7 @@ async def audit_draft_docx(
     sector: Optional[str] = Form(None),
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
+    document_type: str = Form("auto"),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1226,6 +1273,7 @@ async def audit_draft_docx(
             user=user,
             llm_model=llm_model,
             use_two_tier=use_two_tier,
+            document_type=document_type,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_DOCX",
@@ -1256,6 +1304,7 @@ async def audit_draft_pdf(
     sector: Optional[str] = Form(None),
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
+    document_type: str = Form("auto"),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1290,6 +1339,7 @@ async def audit_draft_pdf(
             user=user,
             llm_model=llm_model,
             use_two_tier=use_two_tier,
+            document_type=document_type,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_PDF",
@@ -1341,6 +1391,7 @@ async def audit_draft_text(
         user=user,
         llm_model=req.llm_model,
         use_two_tier=req.use_two_tier,
+        document_type=req.document_type,
     )
     state.audit_logger.log(
         action="AUDIT_DRAFT_TEXT",
@@ -1365,6 +1416,7 @@ async def create_audit_job(
     sector: Optional[str] = Form(None),
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
+    document_type: str = Form("auto"),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1380,6 +1432,7 @@ async def create_audit_job(
         "sector": sector,
         "llm_model": llm_model,
         "use_two_tier": use_two_tier,
+        "document_type": document_type,
         "draft_title": title or (file.filename if file else "Хуулийн төсөл"),
         "user_id": owner_id,
         "username": user.username,
@@ -1819,6 +1872,9 @@ async def compare_audit_models(
                 "NORM_CONTRADICTION": sum(1 for f in active_findings if f.get("overlap_type") == "NORM_CONTRADICTION"),
                 "MANDATE_OVERLAP": sum(1 for f in active_findings if f.get("overlap_type") == "MANDATE_OVERLAP"),
                 "TERM_CONFLICT": sum(1 for f in active_findings if f.get("overlap_type") == "TERM_CONFLICT"),
+                "HIERARCHY_CONFLICT": sum(1 for f in active_findings if f.get("overlap_type") == "HIERARCHY_CONFLICT"),
+                "BROKEN_CITATION": sum(1 for f in active_findings if f.get("overlap_type") == "BROKEN_CITATION"),
+                "INTERNAL_CONFLICT": sum(1 for f in active_findings if f.get("overlap_type") == "INTERNAL_CONFLICT"),
             },
             "gaps_detected": len(gaps_dicts),
             "zzs_proposals_count": len(zzs_list),

@@ -82,6 +82,8 @@ def _extract_report_context(
     kg_insights = list(audit_report.get("kg_insights") or [])
     zzs_proposals = list(audit_report.get("zzs_proposals") or [])
     summary = dict(audit_report.get("summary") or {})
+    document_type = str(audit_report.get("document_type") or "law_draft").strip()
+    methodology_analysis = dict(audit_report.get("methodology_analysis") or {})
 
     total_findings = int(summary.get("total_findings", len(findings)))
     high_cnt = int(summary.get("high_severity", sum(1 for f in findings if f.get("severity") == "HIGH")))
@@ -120,6 +122,9 @@ def _extract_report_context(
         ("Мэдлэгийн граф (KG) дүн шинжилгээ", str(summary.get("kg_insights_count", len(kg_insights)))),
         ("ЗЗС болон дагалдах хуулийн санал", str(summary.get("zzs_proposals_count", len(zzs_proposals)))),
     ]
+    if methodology_analysis:
+        doc_type_mn = "Захиргааны хэм хэмжээний дэд акт" if document_type == "subordinate_act" else "Хуулийн төсөл (УИХ)"
+        kpi_rows.append(("Баримт бичгийн төрөл / 5-хэмжээст оноо", f"{doc_type_mn} / {methodology_analysis.get('matrix_score_pct', 0)}%"))
 
     return {
         "org_name": resolved_org,
@@ -133,6 +138,8 @@ def _extract_report_context(
         "gaps": gaps,
         "kg_insights": kg_insights,
         "zzs_proposals": zzs_proposals,
+        "document_type": document_type,
+        "methodology_analysis": methodology_analysis,
     }
 
 
@@ -337,9 +344,10 @@ def generate_mns5140_docx(
             m_code = str(f.get("matched_provision_code") or "-")
             url = _resolve_finding_url(f)
 
+            crit_suffix = f" [{f.get('criterion_code')}]" if f.get("criterion_code") else ""
             _add_mn_paragraph(
                 doc,
-                f"{idx}. [{sev}] {otype} — Төслийн {d_code} ↔ {m_act} ({m_code})",
+                f"{idx}. [{sev}] {otype}{crit_suffix} — Төслийн {d_code} ↔ {m_act} ({m_code})",
                 size_pt=12,
                 bold=True,
                 space_before=6,
@@ -380,9 +388,10 @@ def generate_mns5140_docx(
     else:
         for idx, g in enumerate(ctx["gaps"], start=1):
             g_url = _resolve_finding_url(g, title_key="legal_basis")
+            g_crit = f" ({g.get('criterion_code')})" if g.get("criterion_code") else ""
             _add_mn_paragraph(
                 doc,
-                f"{idx}. [{g.get('severity', 'MEDIUM')}] {g.get('gap_type', 'GAP')} — {g.get('title', '')}",
+                f"{idx}. [{g.get('severity', 'MEDIUM')}] {g.get('gap_type', 'GAP')}{g_crit} — {g.get('title', '')}",
                 size_pt=12,
                 bold=True,
                 space_before=4,
@@ -463,6 +472,89 @@ def generate_mns5140_docx(
             _add_mn_paragraph(doc, f"Саналын томьёолол: {z.get('amendment_wording', '-')}", size_pt=11)
             _add_mn_paragraph(doc, f"Үндэслэл: {z.get('legal_justification', '-')}", size_pt=11)
             _add_mn_paragraph(doc, f"Эх сурвалж: {z_url}", size_pt=11)
+
+    # V. 5-Dimension Matrix, 7.3.6 Prohibition-Sanction Mapping & Delegated Acts
+    method = ctx.get("methodology_analysis") or {}
+    matrix_5d = list(method.get("matrix_5d") or [])
+    matrix_736 = list(method.get("prohibition_sanction_matrix") or [])
+    delegated_acts = list(method.get("delegated_acts") or [])
+    sub_check = dict(method.get("subordinate_act_check") or {})
+    if matrix_5d or matrix_736 or delegated_acts:
+        _add_mn_paragraph(
+            doc,
+            "V. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ",
+            size_pt=12,
+            bold=True,
+            space_before=12,
+            space_after=4,
+        )
+        _add_mn_paragraph(
+            doc,
+            f"Аргачлалын хувилбар: {method.get('methodology_version', 'v2.1')} | 5-хэмжээст оноо: {method.get('matrix_score_pct', 0)}%",
+            size_pt=11,
+            bold=True,
+            space_after=4,
+        )
+        if sub_check.get("is_subordinate_act"):
+            _add_mn_paragraph(
+                doc,
+                f"Дэд актын шалгалт (ЗЕХ 40.2.3/40.3): {sub_check.get('notes', '')}",
+                size_pt=11,
+                space_after=4,
+            )
+
+        if matrix_5d:
+            _add_mn_paragraph(doc, "5.1. Таван хэмжээст агуулгын үнэлгээний матриц (ХЗДХС-84 / 3.1.3.б)", size_pt=11, bold=True)
+            m_tbl = doc.add_table(rows=1, cols=4)
+            m_tbl.style = "Table Grid"
+            m_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            m_tbl.autofit = False
+            m_widths = [Mm(52), Mm(38), Mm(25), Mm(50)]
+            for idx_c, w in enumerate(m_widths):
+                m_tbl.columns[idx_c].width = w
+            headers_m = ("Хэмжээс / Шалгуур", "Түвшин", "Заалтууд", "Дүгнэлт")
+            for idx_c, hdr in enumerate(headers_m):
+                _write_cell_text(m_tbl.cell(0, idx_c), hdr, size_pt=10, bold_label=True, fill_hex="E2E8F0")
+            for row in matrix_5d:
+                rc = m_tbl.add_row().cells
+                _write_cell_text(rc[0], f"{row.get('name_mn', '')}\n({row.get('criterion_code', '')})", size_pt=10, bold_label=True)
+                _write_cell_text(rc[1], str(row.get("coverage_level_mn") or "-"), size_pt=10, bold_label=False)
+                _write_cell_text(rc[2], ", ".join(row.get("matched_provisions") or []) or "-", size_pt=10, bold_label=False)
+                _write_cell_text(rc[3], str(row.get("notes") or "-"), size_pt=10, bold_label=False)
+
+        if matrix_736:
+            _add_mn_paragraph(doc, "5.2. Хориглолт, үүрэг ба хариуцлагын 1:1 тулгалт (ХЗДХС-84 / 7.3.6)", size_pt=11, bold=True, space_before=6)
+            p_tbl = doc.add_table(rows=1, cols=4)
+            p_tbl.style = "Table Grid"
+            p_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            p_tbl.autofit = False
+            for idx_c, w in enumerate([Mm(25), Mm(35), Mm(30), Mm(75)]):
+                p_tbl.columns[idx_c].width = w
+            for idx_c, hdr in enumerate(("Заалт", "Төрөл", "Хариуцлага", "Үр дүн / Эх бичвэр")):
+                _write_cell_text(p_tbl.cell(0, idx_c), hdr, size_pt=10, bold_label=True, fill_hex="E2E8F0")
+            for row in matrix_736[:25]:
+                rc = p_tbl.add_row().cells
+                _write_cell_text(rc[0], str(row.get("provision_code") or "-"), size_pt=10, bold_label=True)
+                _write_cell_text(rc[1], str(row.get("obligation_type") or "-"), size_pt=10, bold_label=False)
+                _write_cell_text(rc[2], str(row.get("linked_sanction_code") or "Байхгүй"), size_pt=10, bold_label=False)
+                _write_cell_text(rc[3], f"[{row.get('mapping_status')}] {row.get('clause_excerpt', '')}", size_pt=10, bold_label=False)
+
+        if delegated_acts:
+            _add_mn_paragraph(doc, "5.3. Эрх шилжүүлсэн дэд актын бүртгэл", size_pt=11, bold=True, space_before=6)
+            d_tbl = doc.add_table(rows=1, cols=4)
+            d_tbl.style = "Table Grid"
+            d_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            d_tbl.autofit = False
+            for idx_c, w in enumerate([Mm(25), Mm(30), Mm(45), Mm(65)]):
+                d_tbl.columns[idx_c].width = w
+            for idx_c, hdr in enumerate(("Заалт", "Актын төрөл", "Батлах этгээд", "Заалтын утга")):
+                _write_cell_text(d_tbl.cell(0, idx_c), hdr, size_pt=10, bold_label=True, fill_hex="E2E8F0")
+            for row in delegated_acts[:25]:
+                rc = d_tbl.add_row().cells
+                _write_cell_text(rc[0], str(row.get("provision_code") or "-"), size_pt=10, bold_label=True)
+                _write_cell_text(rc[1], str(row.get("act_kind") or "-"), size_pt=10, bold_label=False)
+                _write_cell_text(rc[2], str(row.get("delegated_authority") or "-"), size_pt=10, bold_label=False)
+                _write_cell_text(rc[3], str(row.get("clause_excerpt") or "-"), size_pt=10, bold_label=False)
 
     # Closing disclaimer reminder
     _add_mn_paragraph(doc, ctx["disclaimer"], size_pt=10, bold=True, space_before=10, space_after=2)
@@ -679,9 +771,10 @@ def generate_mns5140_pdf(
             m_code = f.get("matched_provision_code") or "-"
             url = _resolve_finding_url(f)
 
+            crit_suffix = f" [{_esc(f.get('criterion_code'))}]" if f.get("criterion_code") else ""
             story.append(
                 Paragraph(
-                    f"<b>{idx}. [{_esc(sev)}] {_esc(otype)} — Төслийн {_esc(d_code)} ↔ {_esc(m_act)} ({_esc(m_code)})</b>",
+                    f"<b>{idx}. [{_esc(sev)}] {_esc(otype)}{crit_suffix} — Төслийн {_esc(d_code)} ↔ {_esc(m_act)} ({_esc(m_code)})</b>",
                     style_body,
                 )
             )
@@ -715,9 +808,10 @@ def generate_mns5140_pdf(
     else:
         for idx, g in enumerate(ctx["gaps"], start=1):
             g_url = _resolve_finding_url(g, title_key="legal_basis")
+            g_crit = f" ({_esc(g.get('criterion_code'))})" if g.get("criterion_code") else ""
             story.append(
                 Paragraph(
-                    f"<b>{idx}. [{_esc(g.get('severity', 'MEDIUM'))}] {_esc(g.get('gap_type', 'GAP'))} — {_esc(g.get('title', ''))}</b>",
+                    f"<b>{idx}. [{_esc(g.get('severity', 'MEDIUM'))}] {_esc(g.get('gap_type', 'GAP'))}{g_crit} — {_esc(g.get('title', ''))}</b>",
                     style_body,
                 )
             )
@@ -771,6 +865,113 @@ def generate_mns5140_pdf(
             story.append(Paragraph(f"<b>Саналын томьёолол:</b> {_esc(z.get('amendment_wording', '-'))}", style_small))
             story.append(Paragraph(f"<b>Үндэслэл:</b> {_esc(z.get('legal_justification', '-'))}", style_small))
             story.append(Paragraph(f"<b>Эх сурвалж:</b> {_esc(z_url)}", style_small))
+
+    # V. Methodology Matrix & 7.3.6
+    method = ctx.get("methodology_analysis") or {}
+    matrix_5d = list(method.get("matrix_5d") or [])
+    matrix_736 = list(method.get("prohibition_sanction_matrix") or [])
+    delegated_acts = list(method.get("delegated_acts") or [])
+    sub_check = dict(method.get("subordinate_act_check") or {})
+    if matrix_5d or matrix_736 or delegated_acts:
+        story.append(Paragraph("V. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ", style_h2))
+        story.append(
+            Paragraph(
+                f"<b>Аргачлал:</b> {_esc(method.get('methodology_version', 'v2.1'))} | "
+                f"<b>5-хэмжээст оноо:</b> {_esc(method.get('matrix_score_pct', 0))}%",
+                style_small,
+            )
+        )
+        if sub_check.get("is_subordinate_act"):
+            story.append(Paragraph(f"<b>Дэд актын шалгалт (ЗЕХ 40.2.3/40.3):</b> {_esc(sub_check.get('notes', ''))}", style_small))
+
+        if matrix_5d:
+            m_data = [[
+                Paragraph("<b>Хэмжээс</b>", style_small),
+                Paragraph("<b>Үнэлгээ</b>", style_small),
+                Paragraph("<b>Заалтууд</b>", style_small),
+                Paragraph("<b>Дүгнэлт</b>", style_small),
+            ]]
+            for row in matrix_5d:
+                m_data.append([
+                    Paragraph(f"{_esc(row.get('name_mn', ''))}<br/><i>{_esc(row.get('criterion_code', ''))}</i>", style_small),
+                    Paragraph(f"<b>{_esc(row.get('coverage_level_mn', '-'))}</b>", style_small),
+                    Paragraph(_esc(", ".join(row.get("matched_provisions") or []) or "-"), style_small),
+                    Paragraph(_esc(row.get("notes") or "-"), style_small),
+                ])
+            m_pdf_tbl = Table(m_data, colWidths=[50 * mm, 38 * mm, 27 * mm, 50 * mm])
+            m_pdf_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#94A3B8")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ]
+                )
+            )
+            story.append(Spacer(1, 2 * mm))
+            story.append(m_pdf_tbl)
+
+        if matrix_736:
+            story.append(Spacer(1, 3 * mm))
+            story.append(Paragraph("<b>5.2. Хориглолт/үүрэг ↔ Хариуцлагын 1:1 тулгалт (ХЗДХС-84 / 7.3.6)</b>", style_small))
+            p_data = [[
+                Paragraph("<b>Заалт</b>", style_small),
+                Paragraph("<b>Төрөл</b>", style_small),
+                Paragraph("<b>Хариуцлага</b>", style_small),
+                Paragraph("<b>Төлөв ба утга</b>", style_small),
+            ]]
+            for row in matrix_736[:25]:
+                p_data.append([
+                    Paragraph(_esc(row.get("provision_code") or "-"), style_small),
+                    Paragraph(_esc(row.get("obligation_type") or "-"), style_small),
+                    Paragraph(_esc(row.get("linked_sanction_code") or "Байхгүй"), style_small),
+                    Paragraph(_esc(f"[{row.get('mapping_status')}] {row.get('clause_excerpt', '')}"), style_small),
+                ])
+            p_pdf_tbl = Table(p_data, colWidths=[22 * mm, 32 * mm, 28 * mm, 83 * mm])
+            p_pdf_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#94A3B8")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ]
+                )
+            )
+            story.append(p_pdf_tbl)
+
+        if delegated_acts:
+            story.append(Spacer(1, 3 * mm))
+            story.append(Paragraph("<b>5.3. Эрх шилжүүлсэн дэд актын бүртгэл</b>", style_small))
+            d_data = [[
+                Paragraph("<b>Заалт</b>", style_small),
+                Paragraph("<b>Төрөл</b>", style_small),
+                Paragraph("<b>Батлах этгээд</b>", style_small),
+                Paragraph("<b>Утга</b>", style_small),
+            ]]
+            for row in delegated_acts[:25]:
+                d_data.append([
+                    Paragraph(_esc(row.get("provision_code") or "-"), style_small),
+                    Paragraph(_esc(row.get("act_kind") or "-"), style_small),
+                    Paragraph(_esc(row.get("delegated_authority") or "-"), style_small),
+                    Paragraph(_esc(row.get("clause_excerpt") or "-"), style_small),
+                ])
+            d_pdf_tbl = Table(d_data, colWidths=[22 * mm, 28 * mm, 45 * mm, 70 * mm])
+            d_pdf_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#94A3B8")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                    ]
+                )
+            )
+            story.append(d_pdf_tbl)
 
     story.append(Spacer(1, 6 * mm))
     story.append(Paragraph(_esc(ctx["disclaimer"]), style_disc))

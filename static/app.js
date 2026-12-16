@@ -9,6 +9,9 @@
     NORM_CONTRADICTION: "Хэм хэмжээний зөрчил (NORM_CONTRADICTION)",
     TERM_CONFLICT: "Нэр томьёоны зөрүү (TERM_CONFLICT)",
     MANDATE_OVERLAP: "Чиг үүргийн давхцал (MANDATE_OVERLAP)",
+    HIERARCHY_CONFLICT: "Эрэмблэлийн зөрчил (HIERARCHY_CONFLICT)",
+    BROKEN_CITATION: "Хүчингүй/буруу ишлэл (BROKEN_CITATION)",
+    INTERNAL_CONFLICT: "Дотоод зөрчил (INTERNAL_CONFLICT)",
     NO_OVERLAP: "Давхардалгүй (NO_OVERLAP)"
   };
 
@@ -17,7 +20,15 @@
     MISSING_IMPLEMENTING_AGENCY: "Хэрэгжүүлэгч байгууллага тодорхойгүй",
     MISSING_RULEMAKING_AUTHORITY: "Журам батлах эрх хэмжээ дутуу",
     MISSING_TRANSITIONAL_EFFECTIVE: "Дагаж мөрдөх / шилжилтийн зохицуулалт дутуу",
-    MISSING_COMPANION_AMENDMENT: "Дагалдах хуулийн төсөл дутуу"
+    MISSING_COMPANION_AMENDMENT: "Дагалдах хуулийн төсөл дутуу",
+    BROKEN_OR_REPEALED_CITATION: "Хүчингүй буюу буруу ишлэл",
+    UNSANCTIONED_PROHIBITION: "Хариуцлагагүй хориглолт/үүрэг (7.3.6)",
+    MISSING_ME_MECHANISM: "ХШҮ / тайлагналын механизм дутуу",
+    DECLARATORY_NO_PROCEDURE: "Хэрэгжих журамгүй тунхаглал",
+    MISSING_FUNDING_MECHANISM: "Санхүүжилтийн эх үүсвэр тодорхойгүй",
+    AUTHORITY_TYPE_MISCLASSIFICATION: "Бүрэн эрх ба эрх/үүрэг холилдсон",
+    AMBIGUOUS_DRAFTING: "Тодорхой бус найруулга / зөрүүтэй товчлол",
+    MISSING_DELEGATION_BASIS: "Дэд актын хуулийн үндэслэл дутуу (ЗЕХ 40)"
   };
 
   const REVIEW_LABELS = {
@@ -68,6 +79,7 @@
   const selectedFileSize = document.getElementById("selected-file-size");
   const pasteTitleInput = document.getElementById("paste-title-input");
   const pasteTextArea = document.getElementById("paste-text-area");
+  const documentTypeSelect = document.getElementById("document-type-select");
   const sectorSelect = document.getElementById("sector-select");
   const thresholdSlider = document.getElementById("threshold-slider");
   const thresholdVal = document.getElementById("threshold-val");
@@ -596,6 +608,7 @@
   runAuditBtn.addEventListener("click", async () => {
     const threshold = thresholdSlider.value;
     const useLlm = useLlmToggle.checked;
+    const documentType = documentTypeSelect ? documentTypeSelect.value : "auto";
     const sector = sectorSelect.value;
     const useSse = useSseToggle.checked;
     const modelSelEl = document.getElementById("llm-model-select");
@@ -625,6 +638,7 @@
         form.append("use_llm", useLlm ? "true" : "false");
         form.append("use_celery", "true");
         form.append("top_k", "2");
+        form.append("document_type", documentType);
         if (sector) form.append("sector", sector);
         if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
         if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
@@ -653,6 +667,7 @@
         form.append("use_llm", useLlm ? "true" : "false");
         form.append("use_celery", "true");
         form.append("top_k", "2");
+        form.append("document_type", documentType);
         if (sector) form.append("sector", sector);
         if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
         if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
@@ -669,6 +684,7 @@
           threshold: Number(threshold),
           use_llm: useLlm,
           top_k: 2,
+          document_type: documentType,
           sector: sector || null
         };
         if (selectedModel && selectedModel !== "auto") textBody.llm_model = selectedModel;
@@ -732,19 +748,29 @@
     document.getElementById("kpi-contra").textContent = s.norm_contradiction ?? findings.filter((f) => f.overlap_type === "NORM_CONTRADICTION").length;
     document.getElementById("kpi-other").textContent =
       (s.mandate_overlap ?? findings.filter((f) => f.overlap_type === "MANDATE_OVERLAP").length) +
-      (s.term_conflict ?? findings.filter((f) => f.overlap_type === "TERM_CONFLICT").length);
+      (s.term_conflict ?? findings.filter((f) => f.overlap_type === "TERM_CONFLICT").length) +
+      (s.hierarchy_conflict ?? findings.filter((f) => f.overlap_type === "HIERARCHY_CONFLICT").length) +
+      (s.broken_citation ?? findings.filter((f) => f.overlap_type === "BROKEN_CITATION").length) +
+      (s.internal_conflict ?? findings.filter((f) => f.overlap_type === "INTERNAL_CONFLICT").length);
 
     document.getElementById("chip-findings").textContent = findings.length;
     document.getElementById("chip-gaps").textContent = gaps.length;
     document.getElementById("chip-kg").textContent = kg.length;
     document.getElementById("chip-zzs").textContent = zzs.length;
+    const chipMethod = document.getElementById("chip-methodology");
+    if (chipMethod) {
+      const mScore = report.methodology_analysis && report.methodology_analysis.matrix_score_pct;
+      chipMethod.textContent = mScore != null ? `${mScore}%` : "0%";
+    }
 
+    const docTypeBadge =
+      report.document_type === "subordinate_act" ? "Дэд акт / ЗХХА" : "Хуулийн төсөл";
     const modelLabel =
       report.auditor_model_profile ||
       (findings[0] && findings[0].auditor_model) ||
       "";
     document.getElementById("draft-title-label").textContent = report.draft_title
-      ? `Төсөл: ${report.draft_title}${modelLabel ? ` • Модель: ${modelLabel}` : ""}`
+      ? `Төсөл: ${report.draft_title} • Төрөл: ${docTypeBadge}${modelLabel ? ` • Модель: ${modelLabel}` : ""}`
       : "";
 
     const warningBanner = document.getElementById("llm-warning-banner");
@@ -771,6 +797,7 @@
     renderGaps();
     renderKgInsights();
     renderZzsProposals();
+    renderMethodology();
   }
 
   function renderFindings() {
@@ -808,6 +835,7 @@
               <div class="badge-group">
                 <span class="badge badge-${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
                 <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
+                ${f.criterion_code ? `<span class="criterion-badge">${escapeHtml(f.criterion_code)}</span>` : ""}
                 <span class="badge badge-review-${escapeHtml(reviewStatus)}" id="review-badge-${realIdx}">${escapeHtml(reviewLabel)}</span>
                 <span style="font-size:0.84rem; font-weight:700;">Төслийн заалт ${escapeHtml(f.draft_provision_code)}</span>
               </div>
@@ -981,6 +1009,7 @@
               <div class="badge-group">
                 <span class="badge badge-${escapeHtml(g.severity || "MEDIUM")}">${escapeHtml(g.severity || "MEDIUM")}</span>
                 <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
+                ${g.criterion_code ? `<span class="criterion-badge">${escapeHtml(g.criterion_code)}</span>` : ""}
               </div>
               ${src ? `<a class="source-link" href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(g.legal_basis || "legalinfo.mn")}</a>` : ""}
             </div>
@@ -1112,6 +1141,131 @@
         copyToClipboard(el ? el.textContent : "", btn, "📋 Хуулах");
       });
     });
+  }
+
+  function renderMethodology() {
+    const container = document.getElementById("methodology-container");
+    if (!container) return;
+    const method = currentReport && currentReport.methodology_analysis;
+    if (!method) {
+      container.innerHTML = `<div class="empty-state">Энэхүү тайланд v2.1 арга зүйн матриц үүсээгүй байна.</div>`;
+      return;
+    }
+
+    const matrix5d = Array.isArray(method.matrix_5d) ? method.matrix_5d : [];
+    const matrix736 = Array.isArray(method.prohibition_sanction_matrix) ? method.prohibition_sanction_matrix : [];
+    const delegatedActs = Array.isArray(method.delegated_acts) ? method.delegated_acts : [];
+    const subCheck = method.subordinate_act_check || {};
+    const citAudit = method.citation_audit || {};
+
+    const docBanner = subCheck.is_subordinate_act
+      ? `<div class="subordinate-banner ${subCheck.zekh_40_compliant ? "is-ok" : "is-warn"}">
+           <strong>📜 Захиргааны хэм хэмжээний дэд акт (ЗЕХ 40.2.3, 40.3):</strong>
+           ${escapeHtml(subCheck.notes || "")}
+           ${
+             Array.isArray(subCheck.cited_enabling_clauses) && subCheck.cited_enabling_clauses.length
+               ? `<div style="margin-top:4px; font-size:0.82rem;"><strong>Үндэслэсэн заалт:</strong> ${escapeHtml(subCheck.cited_enabling_clauses.join("; "))}</div>`
+               : ""
+           }
+         </div>`
+      : "";
+
+    const matrixHtml = `
+      <div class="card section-card" style="margin-bottom:14px;">
+        <div class="section-head">
+          <div>
+            <h3>📊 5-Хэмжээст Агуулгын Матриц (ХЗДХС-84 / 3.1.3.б)</h3>
+            <p class="section-sub">${escapeHtml(method.methodology_version || "v2.1")} • Нийцлийн оноо: <strong>${escapeHtml(method.matrix_score_pct ?? 0)}%</strong></p>
+          </div>
+          <span class="badge ${method.matrix_score_pct >= 70 ? "badge-LOW" : method.matrix_score_pct >= 40 ? "badge-MEDIUM" : "badge-HIGH"}">
+            ${escapeHtml(method.matrix_score_pct ?? 0)}% бүрэн бүрдэл
+          </span>
+        </div>
+        ${docBanner}
+        <div class="data-table-wrap">
+          <table class="data-table matrix-table">
+            <thead>
+              <tr>
+                <th>Хэмжээс ба Шалгуур</th>
+                <th>Зохицуулалтын зэрэг</th>
+                <th>Холбогдох заалт</th>
+                <th>Тайлбар</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${matrix5d
+                .map(
+                  (r) => `
+                  <tr>
+                    <td><strong>${escapeHtml(r.name_mn)}</strong><br /><span class="criterion-badge">${escapeHtml(r.criterion_code)}</span></td>
+                    <td><span class="coverage-pill coverage-${escapeHtml(r.status || "missing")}">${escapeHtml(r.coverage_level_mn || "-")}</span></td>
+                    <td>${escapeHtml((r.matched_provisions || []).join(", ") || "—")}</td>
+                    <td>${escapeHtml(r.notes || "")}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    const tbl736Html = `
+      <div class="card section-card" style="margin-bottom:14px;">
+        <h3>⚖️ Хориглолт / Үүрэг ↔ Хариуцлагын 1:1 Тулгалт (Шалгуур 7.3.6)</h3>
+        ${
+          matrix736.length
+            ? `<div class="data-table-wrap"><table class="data-table matrix-table">
+                <thead><tr><th>Заалт</th><th>Төрөл</th><th>Холбосон хариуцлага</th><th>Төлөв</th><th>Эх бичвэр</th></tr></thead>
+                <tbody>
+                  ${matrix736
+                    .map(
+                      (r) => `
+                      <tr>
+                        <td><strong>${escapeHtml(r.provision_code)}</strong></td>
+                        <td>${escapeHtml(r.obligation_type)}</td>
+                        <td>${escapeHtml(r.linked_sanction_code || "Байхгүй")}</td>
+                        <td><span class="coverage-pill coverage-${r.mapping_status === "explicit_1to1" ? "covered" : r.mapping_status === "general_catchall" ? "partial" : "missing"}">${escapeHtml(r.mapping_status)}</span></td>
+                        <td>${escapeHtml(r.clause_excerpt || "")}</td>
+                      </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table></div>`
+            : `<p class="section-sub">Төсөлд хориглолт эсвэл тусгай хугацаатай үүрэг бүхий заалт илрээгүй байна.</p>`
+        }
+      </div>
+    `;
+
+    const delegatedHtml = `
+      <div class="card section-card">
+        <h3>📑 Эрх шилжүүлсэн дэд актын бүртгэл ба Ишлэлийн шалгалт</h3>
+        <p class="section-sub">Дотоод ишлэл: ${escapeHtml(citAudit.total_internal_refs ?? 0)} | Алдаатай дотоод ишлэл: ${escapeHtml((citAudit.broken_internal_refs || []).length)} | Хүчингүй гадаад хуулийн ишлэл: ${escapeHtml((citAudit.repealed_external_refs || []).length)}</p>
+        ${
+          delegatedActs.length
+            ? `<div class="data-table-wrap" style="margin-top:10px;"><table class="data-table matrix-table">
+                <thead><tr><th>Заалт</th><th>Актын төрөл</th><th>Батлах эрх бүхий этгээд</th><th>Тодорхой эсэх</th><th>Эх бичвэр</th></tr></thead>
+                <tbody>
+                  ${delegatedActs
+                    .map(
+                      (d) => `
+                      <tr>
+                        <td><strong>${escapeHtml(d.provision_code)}</strong></td>
+                        <td>${escapeHtml(d.act_kind)}</td>
+                        <td>${escapeHtml(d.delegated_authority)}</td>
+                        <td><span class="coverage-pill coverage-${d.has_clear_authority ? "covered" : "missing"}">${d.has_clear_authority ? "Тодорхой" : "Тодорхойгүй"}</span></td>
+                        <td>${escapeHtml(d.clause_excerpt || "")}</td>
+                      </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table></div>`
+            : `<p class="section-sub" style="margin-top:8px;">Журам, дүрэм, аргачлал батлах эрх шилжүүлэлт бүртгэгдээгүй байна.</p>`
+        }
+      </div>
+    `;
+
+    container.innerHTML = matrixHtml + tbl736Html + delegatedHtml;
   }
 
   // ------------------------------------------------------------------

@@ -22,6 +22,7 @@ if _PROJECT_ROOT not in sys.path:
 
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url  # noqa: E402
 from ai.kg_analyzer import KnowledgeGraphAnalyzer  # noqa: E402
+from ai.methodology_analyzer import detect_document_type  # noqa: E402
 from ai.reranker import CandidateReranker  # noqa: E402
 from ai.zzs_generator import ZZSCompanionGenerator  # noqa: E402
 from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text  # noqa: E402
@@ -463,7 +464,7 @@ class AuditJobManager:
             await asyncio.to_thread(thread.join, timeout)
         return self.job_store.get_job(job_id)
 
-    def _parse_draft(self, payload: dict[str, Any]) -> ParsedActResult:
+    def _parse_draft_with_text(self, payload: dict[str, Any]) -> tuple[ParsedActResult, str]:
         draft_title = str(payload.get("draft_title") or "Хуулийн төсөл")
         docx_b64 = payload.get("docx_b64")
         if docx_b64:
@@ -475,13 +476,18 @@ class AuditJobManager:
                 title_override=payload.get("draft_title"),
                 act_type="Хуулийн төсөл",
             )
-            return self.parser.parse(cleaned.clean_text, cleaned.title)
+            return self.parser.parse(cleaned.clean_text, cleaned.title), cleaned.clean_text
 
         draft_text = str(payload.get("draft_text") or "").strip()
         if not draft_text:
             raise ValueError("Хуулийн төслийн текст эсвэл DOCX өгөгдөл хоосон байна.")
         cleaned_text, _ = clean_raw_legal_text(draft_text)
-        return self.parser.parse(cleaned_text or draft_text, draft_title)
+        final_text = cleaned_text or draft_text
+        return self.parser.parse(final_text, draft_title), final_text
+
+    def _parse_draft(self, payload: dict[str, Any]) -> ParsedActResult:
+        parsed, _ = self._parse_draft_with_text(payload)
+        return parsed
 
     def _resolve_auditor(self, payload: dict[str, Any]) -> LegislativeOverlapAuditor:
         req_model = str(payload.get("llm_model") or "").strip()
@@ -575,6 +581,9 @@ class AuditJobManager:
         zzs_dicts: Optional[list[dict[str, Any]]] = None,
         llm_warnings: Optional[list[str]] = None,
         auditor: Optional[LegislativeOverlapAuditor] = None,
+        full_text: str = "",
+        resolved_doc_type: Optional[str] = None,
+        methodology_analysis: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         payload = payload or {}
         findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
@@ -626,7 +635,33 @@ class AuditJobManager:
             )
         )
 
-        gaps_out = gap_dicts if gap_dicts is not None else [asdict(g) for g in self.gap_detector.analyze(parsed)]
+        doc_type_req = str(payload.get("document_type") or "auto")
+        doc_type = resolved_doc_type or detect_document_type(parsed.title, full_text, requested=doc_type_req)
+        gaps_out = (
+            gap_dicts
+            if gap_dicts is not None
+            else [
+                asdict(g)
+                for g in self.gap_detector.analyze(
+                    parsed,
+                    full_text=full_text,
+                    include_methodology=True,
+                    document_type=doc_type,
+                    store=self.legal_store,
+                )
+            ]
+        )
+        method_out = (
+            methodology_analysis
+            if methodology_analysis is not None
+            else self.gap_detector.analyze_methodology(
+                parsed,
+                full_text=full_text,
+                document_type=doc_type,
+                store=self.legal_store,
+                findings=deduped,
+            )
+        )
         if kg_dicts is not None:
             kg_out = kg_dicts
         else:
@@ -652,15 +687,26 @@ class AuditJobManager:
             "mandate_overlap": sum(1 for f in deduped if f.get("overlap_type") == "MANDATE_OVERLAP"),
             "norm_contradiction": sum(1 for f in deduped if f.get("overlap_type") == "NORM_CONTRADICTION"),
             "term_conflict": sum(1 for f in deduped if f.get("overlap_type") == "TERM_CONFLICT"),
+            "hierarchy_conflict": sum(1 for f in deduped if f.get("overlap_type") == "HIERARCHY_CONFLICT"),
+            "broken_citation": sum(1 for f in deduped if f.get("overlap_type") == "BROKEN_CITATION"),
+            "internal_conflict": sum(1 for f in deduped if f.get("overlap_type") == "INTERNAL_CONFLICT"),
             "gaps_detected": len(gaps_out),
             "kg_insights_count": len(kg_out),
             "zzs_proposals_count": len(zzs_out),
+            "methodology_matrix_score": method_out.get("matrix_score_pct", 0.0),
+            "unsanctioned_prohibitions": sum(
+                1
+                for r in (method_out.get("prohibition_sanction_matrix") or [])
+                if r.get("mapping_status") == "unsanctioned"
+            ),
+            "delegated_acts_count": len(method_out.get("delegated_acts") or []),
         }
         audit_id = draft_act_id or job_id
         report = {
             "audit_id": audit_id,
             "job_id": job_id,
             "draft_title": parsed.title,
+            "document_type": doc_type,
             "filename": str(payload.get("filename") or ""),
             "use_llm": use_llm,
             "audit_engine": audit_engine,
@@ -675,6 +721,7 @@ class AuditJobManager:
             "gaps": gaps_out,
             "kg_insights": kg_out,
             "zzs_proposals": zzs_out,
+            "methodology_analysis": method_out,
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         if save_findings and hasattr(self.legal_store, "save_audit_run"):
@@ -701,7 +748,12 @@ class AuditJobManager:
     def run_job_sync(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a full draft audit job synchronously, updating progress step-by-step."""
         try:
-            parsed = self._parse_draft(payload)
+            parsed, full_text = self._parse_draft_with_text(payload)
+            resolved_doc_type = detect_document_type(
+                parsed.title,
+                full_text,
+                requested=str(payload.get("document_type") or "auto"),
+            )
             total = len(parsed.provisions)
             if total == 0:
                 raise ValueError("Хуулийн төслөөс бүтэцлэгдсэн зүйл, заалт олдсонгүй.")
@@ -787,12 +839,28 @@ class AuditJobManager:
                     list[dict[str, Any]],
                 ]:
                     llm_warns: list[str] = []
-                    findings_res = await active_auditor.audit_candidates(
-                        filtered_candidates,
-                        use_llm=True,
-                        max_concurrency=int(payload.get("max_concurrency", 5)),
+                    audit_sig = inspect.signature(active_auditor.audit_candidates)
+                    if "document_type" in audit_sig.parameters:
+                        findings_res = await active_auditor.audit_candidates(
+                            filtered_candidates,
+                            use_llm=True,
+                            max_concurrency=int(payload.get("max_concurrency", 5)),
+                            document_type=resolved_doc_type,
+                        )
+                    else:
+                        findings_res = await active_auditor.audit_candidates(
+                            filtered_candidates,
+                            use_llm=True,
+                            max_concurrency=int(payload.get("max_concurrency", 5)),
+                        )
+                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(
+                        parsed,
+                        auditor=active_auditor,
+                        full_text=full_text,
+                        document_type=resolved_doc_type,
+                        store=self.legal_store,
+                        include_methodology=True,
                     )
-                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=active_auditor)
                     llm_warns.extend(g_warns)
                     graph = await asyncio.to_thread(self._load_active_kg_graph)
                     kg_res = [
@@ -817,7 +885,16 @@ class AuditJobManager:
                     self._audit_candidate_sync(cand, use_llm=False, auditor=active_auditor)
                     for cand in filtered_candidates
                 ]
-                gaps_out = [asdict(g) for g in self.gap_detector.analyze(parsed)]
+                gaps_out = [
+                    asdict(g)
+                    for g in self.gap_detector.analyze(
+                        parsed,
+                        full_text=full_text,
+                        include_methodology=True,
+                        document_type=resolved_doc_type,
+                        store=self.legal_store,
+                    )
+                ]
                 active_graph = self._load_active_kg_graph()
                 kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
                 zzs_out = [
@@ -843,6 +920,8 @@ class AuditJobManager:
                 zzs_dicts=zzs_out,
                 llm_warnings=warnings,
                 auditor=active_auditor,
+                full_text=full_text,
+                resolved_doc_type=resolved_doc_type,
             )
             self.job_store.update_job(
                 job_id,
@@ -865,7 +944,12 @@ class AuditJobManager:
     async def run_job_async(self, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a full draft audit job asynchronously, yielding between provisions for SSE."""
         try:
-            parsed = await asyncio.to_thread(self._parse_draft, payload)
+            parsed, full_text = await asyncio.to_thread(self._parse_draft_with_text, payload)
+            resolved_doc_type = detect_document_type(
+                parsed.title,
+                full_text,
+                requested=str(payload.get("document_type") or "auto"),
+            )
             total = len(parsed.provisions)
             if total == 0:
                 raise ValueError("Хуулийн төслөөс бүтэцлэгдсэн зүйл, заалт олдсонгүй.")
@@ -951,11 +1035,20 @@ class AuditJobManager:
                 ),
             )
             if use_llm:
-                raw_findings = await active_auditor.audit_candidates(
-                    filtered_candidates,
-                    use_llm=True,
-                    max_concurrency=int(payload.get("max_concurrency", 5)),
-                )
+                audit_sig = inspect.signature(active_auditor.audit_candidates)
+                if "document_type" in audit_sig.parameters:
+                    raw_findings = await active_auditor.audit_candidates(
+                        filtered_candidates,
+                        use_llm=True,
+                        max_concurrency=int(payload.get("max_concurrency", 5)),
+                        document_type=resolved_doc_type,
+                    )
+                else:
+                    raw_findings = await active_auditor.audit_candidates(
+                        filtered_candidates,
+                        use_llm=True,
+                        max_concurrency=int(payload.get("max_concurrency", 5)),
+                    )
             else:
                 raw_findings = [
                     self._audit_candidate_sync(cand, use_llm=False, auditor=active_auditor)
@@ -964,10 +1057,28 @@ class AuditJobManager:
 
             warnings: list[str] = []
             if use_llm:
-                gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(parsed, auditor=active_auditor)
+                gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(
+                    parsed,
+                    auditor=active_auditor,
+                    full_text=full_text,
+                    document_type=resolved_doc_type,
+                    store=self.legal_store,
+                    include_methodology=True,
+                )
                 warnings.extend(gap_warns)
             else:
-                gaps_out = [asdict(g) for g in await asyncio.to_thread(self.gap_detector.analyze, parsed)]
+                gaps_out = [
+                    asdict(g)
+                    for g in await asyncio.to_thread(
+                        lambda: self.gap_detector.analyze(
+                            parsed,
+                            full_text=full_text,
+                            include_methodology=True,
+                            document_type=resolved_doc_type,
+                            store=self.legal_store,
+                        )
+                    )
+                ]
 
             active_graph = await asyncio.to_thread(self._load_active_kg_graph)
             kg_out = [asdict(k) for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, active_graph, raw_findings)]
@@ -1008,6 +1119,8 @@ class AuditJobManager:
                 zzs_out,
                 warnings,
                 active_auditor,
+                full_text,
+                resolved_doc_type,
             )
             await asyncio.to_thread(
                 self.job_store.update_job,
