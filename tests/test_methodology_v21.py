@@ -334,3 +334,41 @@ def test_fastapi_audit_text_returns_document_type_and_methodology_zero_cost(monk
     assert body["methodology_analysis"]["subordinate_act_check"]["zekh_40_compliant"] is False
     assert any(g["gap_type"] == "MISSING_DELEGATION_BASIS" for g in body["gaps"])
     assert "methodology_matrix_score" in body["summary"]
+
+
+def test_coerce_uuid_handles_dev_local_and_valid_uuid():
+    from db.postgres_store import _coerce_uuid
+
+    assert _coerce_uuid("dev-local") is None
+    assert _coerce_uuid("") is None
+    assert _coerce_uuid(None) is None
+    sample = "12345678-1234-5678-1234-567812345678"
+    assert _coerce_uuid(sample) == sample
+
+
+def test_health_v21_and_demo_payload_zero_cost(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+
+    import main as app_main
+
+    os.environ["EMBEDDING_PROVIDER"] = "mock"
+    with TestClient(app_main.app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert h.json()["version"] == "2.1.0"
+
+        d = client.get("/api/v1/demo")
+        assert d.status_code == 200
+        body = d.json()
+        assert body["document_type"] == "law_draft"
+        assert len(body["findings"]) == 2
+        assert all(f.get("criterion_code") for f in body["findings"])
+        assert len(body["gaps"]) >= 2
+        assert all(g.get("criterion_code") for g in body["gaps"])
+        assert len(body["methodology_analysis"]["matrix_5d"]) == 5
+        assert len(body["methodology_analysis"]["prohibition_sanction_matrix"]) >= 2
+        assert len(body["methodology_analysis"]["delegated_acts"]) >= 1
+

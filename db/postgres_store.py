@@ -1437,7 +1437,7 @@ class PostgresLegalStore:
                 INSERT INTO audit_logs (id, user_id, username, action, resource, details_json, ip_address)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (log_id, user_id, username, action, resource, Jsonb(details or {}), ip_address),
+                (log_id, _coerce_uuid(user_id), username, action, resource, Jsonb(details or {}), ip_address),
             )
             conn.commit()
         return log_id

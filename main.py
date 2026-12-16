@@ -29,7 +29,12 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url
+from ai.gap_detector import (
+    KHTTKH_SOURCE_URL,
+    PRELIMINARY_DISCLAIMER_MN,
+    LegalGapDetector,
+    resolve_verified_legalinfo_url,
+)
 from ai.kg_analyzer import KnowledgeGraphAnalyzer
 from ai.methodology_analyzer import detect_document_type
 from ai.reranker import CandidateReranker
@@ -326,7 +331,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Монгол Улсын Хууль Тогтоомжийн Давхардал Илрүүлэх AI Систем",
-    version="2.0.0",
+    version="2.1.0",
     description="Mongolian Legislative Overlap, Gap & Contradiction Detection System",
     lifespan=lifespan,
 )
@@ -867,7 +872,7 @@ async def health() -> dict[str, Any] | JSONResponse:
             status_code=503,
             content={
                 "status": "degraded",
-                "version": "2.0.0",
+                "version": "2.1.0",
                 "backend": state.store.backend_name,
                 "ai_mode": state.runtime_config.ai_mode,
                 "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
@@ -877,7 +882,7 @@ async def health() -> dict[str, Any] | JSONResponse:
         )
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "backend": state.store.backend_name,
         "ai_mode": state.runtime_config.ai_mode,
         "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
@@ -1997,7 +2002,7 @@ async def get_admin_metrics(
 
 @app.get("/api/v1/demo")
 async def demo_audit() -> dict[str, Any]:
-    """Built-in demo payload showcasing all 4 legislative overlap categories."""
+    """Built-in demo payload showcasing v2.1 legislative overlap, gaps, and 5D matrix."""
     findings = [
         {
             "id": "demo-finding-1",
@@ -2019,6 +2024,7 @@ async def demo_audit() -> dict[str, Any]:
             "lexical_similarity": 0.72,
             "combined_score": 0.94,
             "overlap_type": "EXACT_DUPLICATE",
+            "criterion_code": "ХТтХ-30 / ХЗДХС-84-Давхардал",
             "severity": "HIGH",
             "confidence": 0.97,
             "violated_law_article": "Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль — 7.1",
@@ -2037,7 +2043,7 @@ async def demo_audit() -> dict[str, Any]:
             "draft_provision_code": "5.2",
             "draft_article_title": "Тусгай зөвшөөрөл олгох хугацаа",
             "draft_raw_text": (
-                "5.2. Эрх бүхий байгууллага тусгай зөвшөөрөл хүссэн өргөдлийг хүлээн авснаас хойш "
+                "5.2. Эрх бүхий байгууллага тусгай зөвшөөрөл хүссэн өргөдлийг хүллээн авснаас хойш "
                 "ажлын 5 өдрийн дотор шийдвэрлэж хариу өгөх бөгөөд зөвшөөрөлгүйгээр үйл ажиллагаа эхлүүлэхийг зөвшөөрнө."
             ),
             "matched_act_title": "Зөвшөөрөл, мэдэгдлийн тухай хууль",
@@ -2052,6 +2058,7 @@ async def demo_audit() -> dict[str, Any]:
             "lexical_similarity": 0.54,
             "combined_score": 0.87,
             "overlap_type": "NORM_CONTRADICTION",
+            "criterion_code": "ХТтХ-29 / ХЗДХС-84-Зөрчил",
             "severity": "HIGH",
             "confidence": 0.95,
             "violated_law_article": "Зөвшөөрөл, мэдэгдлийн тухай хууль — 5.3",
@@ -2065,11 +2072,149 @@ async def demo_audit() -> dict[str, Any]:
             "disclaimer": PRELIMINARY_DISCLAIMER_MN,
         },
     ]
+    # Note: fix minor typo check in demo finding 2 ("хүлээн")
+    findings[1]["draft_raw_text"] = (
+        "5.2. Эрх бүхий байгууллага тусгай зөвшөөрөл хүссэн өргөдлийг хүлээн авснаас хойш "
+        "ажлын 5 өдрийн дотор шийдвэрлэж хариу өгөх бөгөөд зөвшөөрөлгүйгээр үйл ажиллагаа эхлүүлэхийг зөвшөөрнө."
+    )
+    demo_gaps = [
+        {
+            "gap_type": "UNSANCTIONED_PROHIBITION",
+            "criterion_code": "ХЗДХС-84 / 7.3.6",
+            "severity": "HIGH",
+            "title": "Хориглолт ба хугацаатай үүрэг хариуцлагын заалтаар баталгаажаагүй (7.3.6)",
+            "description": (
+                "Төслийн 5.2, 6.1 заалтад хугацаа болон хориглолт тогтоосон боловч зөрчсөн этгээд болон "
+                "төрийн албан тушаалтанд хүлээлгэх хариуцлагатай 1:1 уялдаа хийгдээгүй байна."
+            ),
+            "missing_element": "Хариуцлагын зүйлд тусгах 5.2, 6.1 заалтын 1:1 уялдаа",
+            "recommendation": "Хариуцлагын зүйл болон Зөрчлийн тухай хуульд 1:1 хариуцлагын заалт нэмэх.",
+            "legal_basis": "Хууль тогтоомжийн тухай хуулийн 28.3, 29 дүгээр зүйл (Шалгуур ХЗДХС-84 / 7.3.6)",
+            "legal_basis_url": KHTTKH_SOURCE_URL,
+            "matched_act_url": "",
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "verbatim_source_text": "6.1. Байгаль орчны үнэлгээгүйгээр ногоон хөрөнгө оруулалтын гэрчилгээ олгохыг хориглоно.",
+            "source_url": KHTTKH_SOURCE_URL,
+        },
+        {
+            "gap_type": "MISSING_ME_MECHANISM",
+            "criterion_code": "ХЗДХС-84 / 3.1.3.б-5",
+            "severity": "MEDIUM",
+            "title": "Хяналт-шинжилгээ, үнэлгээ (ХШҮ) болон тайлагналын механизм дутуу",
+            "description": "Хуулийн хэрэгжилтэд хяналт-шинжилгээ, үнэлгээ хийх, тайлагнах давтамж болон механизм орхигдсон байна.",
+            "missing_element": "Хэрэгжилтийн хяналт-шинжилгээ, үнэлгээ, тайлагналын зохицуулалт",
+            "recommendation": "Хуулийн хэрэгжилтийн жил бүрийн ХШҮ болон тайлагналын журмыг тусгай зүйлээр тусгах.",
+            "legal_basis": "Хууль тогтоомжийн тухай хуулийн 28, 51 дүгээр зүйл; ЗГ-ын 2016 оны 59-р тогтоол",
+            "legal_basis_url": KHTTKH_SOURCE_URL,
+            "matched_act_url": "",
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "verbatim_source_text": "1.1. Энэ хуулийн зорилт нь ногоон хөрөнгө оруулалтыг дэмжих харилцааг зохицуулахад оршино.",
+            "source_url": KHTTKH_SOURCE_URL,
+        },
+    ]
+    demo_methodology = {
+        "methodology_version": "v2.1 (ХТтХ 2015 + ЗГ-59 + ЗЕХ-40 + ХЗДХС-84)",
+        "document_type": "law_draft",
+        "matrix_5d": [
+            {
+                "dimension_id": "D1_ACTIVITY",
+                "name_mn": "1. Үйл ажиллагаа ба зохицуулах харилцаа",
+                "criterion_code": "ХЗДХС-84 / 3.1.3.б-1",
+                "status": "covered",
+                "coverage_level_mn": "Нарийвчлан хуульчилсан",
+                "matched_provisions": ["1.1", "4.1"],
+                "notes": "Зорилт, зарчим, үндсэн үйл ажиллагааны төрөл ба хамрах хүрээ.",
+            },
+            {
+                "dimension_id": "D2_ACTOR_STATUS",
+                "name_mn": "2. Оролцогчдын эрх зүйн байдал ба бүтэц",
+                "criterion_code": "ХЗДХС-84 / 3.1.3.б-2",
+                "status": "partial",
+                "coverage_level_mn": "Дутагдалтай хуульчилсан",
+                "matched_provisions": ["2.1"],
+                "notes": "Оролцогчдын эрх зүйн зааг болон бүтцийг нарийвчлах шаардлагатай.",
+            },
+            {
+                "dimension_id": "D3_POWER_ALLOCATION",
+                "name_mn": "3. Эрх мэдлийн хуваарилалт (бүрэн эрх / эрх, үүрэг)",
+                "criterion_code": "ХЗДХС-84 / 3.1.3.б-3",
+                "status": "covered",
+                "coverage_level_mn": "Нарийвчлан хуульчилсан",
+                "matched_provisions": ["3.1", "5.2"],
+                "notes": "Засгийн газар, яам, эрх бүхий байгууллагын бүрэн эрхийн зааг.",
+            },
+            {
+                "dimension_id": "D4_FUNDING",
+                "name_mn": "4. Санхүүжилтийн эх үүсвэр ба механизм",
+                "criterion_code": "ХЗДХС-84 / 3.1.3.б-4",
+                "status": "partial",
+                "coverage_level_mn": "Хангалтгүй хуульчилсан",
+                "matched_provisions": ["3.2"],
+                "notes": "Санхүүгийн дэмжлэг дурдсан боловч төсвийн эх үүсвэрийг нарийвчлаагүй.",
+            },
+            {
+                "dimension_id": "D5_ME_LIABILITY",
+                "name_mn": "5. Хяналт-шинжилгээ, үнэлгээ ба хариуцлага",
+                "criterion_code": "ХЗДХС-84 / 3.1.3.б-5 · 7.3.6",
+                "status": "missing",
+                "coverage_level_mn": "Хуульчлаагүй",
+                "matched_provisions": [],
+                "notes": "ХШҮ болон 7.3.6 хариуцлагын 1:1 уялдаа дутуу байна.",
+            },
+        ],
+        "matrix_score_pct": 61.0,
+        "prohibition_sanction_matrix": [
+            {
+                "provision_code": "4.1",
+                "obligation_type": "OBLIGATION",
+                "clause_excerpt": "4.1. Төсөл хэрэгжүүлэгч нь байгаль орчинд нөлөөлөх байдлын ерөнхий үнэлгээг заавал хийлгэнэ.",
+                "linked_sanction_code": "7.1",
+                "mapping_status": "explicit_1to1",
+                "criterion_code": "ХЗДХС-84 / 7.3.6",
+            },
+            {
+                "provision_code": "6.1",
+                "obligation_type": "PROHIBITION",
+                "clause_excerpt": "6.1. Байгаль орчны үнэлгээгүйгээр ногоон хөрөнгө оруулалтын гэрчилгээ олгохыг хориглоно.",
+                "linked_sanction_code": None,
+                "mapping_status": "unsanctioned",
+                "criterion_code": "ХЗДХС-84 / 7.3.6",
+            },
+        ],
+        "delegated_acts": [
+            {
+                "provision_code": "3.2",
+                "delegated_authority": "Засгийн газар",
+                "act_kind": "журам",
+                "clause_excerpt": "3.2. Ногоон хөрөнгө оруулалтын гэрчилгээ олгох журмыг Засгийн газар батална.",
+                "has_clear_authority": True,
+                "criterion_code": "ХЗДХС-84 / Дэд актын бүртгэл",
+            }
+        ],
+        "citation_audit": {
+            "total_internal_refs": 2,
+            "broken_internal_refs": [],
+            "external_law_refs": [
+                "Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль",
+                "Зөвшөөрөл, мэдэгдлийн тухай хууль",
+            ],
+            "repealed_external_refs": [],
+        },
+        "subordinate_act_check": {
+            "is_subordinate_act": False,
+            "has_statutory_basis": True,
+            "cited_enabling_clauses": [],
+            "zekh_40_compliant": None,
+            "notes": "УИХ-аар хэлэлцэх хуулийн төсөл горим.",
+        },
+    }
     return {
         "draft_title": "Демо хуулийн төсөл: Ногоон хөрөнгө оруулалт ба байгаль орчны зөвшөөрлийн тухай",
+        "document_type": "law_draft",
         "filename": "demo_draft.docx",
         "threshold": 0.62,
         "use_llm": False,
+        "auditor_model_profile": "demo-v2.1",
         "disclaimer": PRELIMINARY_DISCLAIMER_MN,
         "summary": {
             "total_draft_provisions": 6,
@@ -2082,14 +2227,21 @@ async def demo_audit() -> dict[str, Any]:
             "mandate_overlap": 0,
             "norm_contradiction": 1,
             "term_conflict": 0,
-            "gaps_detected": 0,
+            "hierarchy_conflict": 0,
+            "broken_citation": 0,
+            "internal_conflict": 0,
+            "gaps_detected": len(demo_gaps),
             "kg_insights_count": 0,
             "zzs_proposals_count": 0,
+            "methodology_matrix_score": demo_methodology["matrix_score_pct"],
+            "unsanctioned_prohibitions": 1,
+            "delegated_acts_count": 1,
         },
         "findings": findings,
-        "gaps": [],
+        "gaps": demo_gaps,
         "kg_insights": [],
         "zzs_proposals": [],
+        "methodology_analysis": demo_methodology,
     }
 
 
