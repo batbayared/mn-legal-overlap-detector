@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import logging
+import os
 import re
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -11,6 +13,8 @@ from typing import Literal
 from lxml import etree
 from pypdf import PdfReader
 
+logger = logging.getLogger(__name__)
+
 MAX_ZIP_ENTRIES = 500
 MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_COMPRESSION_RATIO = 100.0
@@ -18,6 +22,13 @@ MAX_COMPRESSION_RATIO = 100.0
 DOCX_MAGIC = b"PK\x03\x04"
 PDF_MAGIC = b"%PDF-"
 XXE_FORBIDDEN_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+# OCR fallback for scanned (image-only) PDF pages
+OCR_MIN_TEXT_CHARS = 20  # pages with fewer non-space chars than this are OCR'd
+OCR_DPI = 300
+OCR_PREFERRED_LANGS = ("mon", "rus", "eng")
+OCR_PAGE_TIMEOUT_SECONDS = 120
+DEFAULT_PDF_OCR_MAX_PAGES = 60
 
 
 class DocumentValidationError(ValueError):
@@ -181,16 +192,97 @@ def extract_pdf_text(
     filename: str = "document.pdf",
     max_bytes: int = 10 * 1024 * 1024,
 ) -> str:
-    """Validate a PDF upload and extract cleaned page text using pypdf."""
+    """Validate a PDF upload and extract cleaned page text using pypdf, with OCR fallback for scanned pages."""
     doc_kind = validate_uploaded_document(content, filename=filename, max_bytes=max_bytes)
     if doc_kind != "pdf":
         raise DocumentValidationError("PDF файл шаардлагатай.", status_code=415)
 
     reader = _validate_pdf_bytes(content)
-    pages_text: list[str] = []
+    page_texts: list[str] = []
     for page in reader.pages:
         raw_text = page.extract_text() or ""
-        cleaned = re.sub(r"[ \t]+", " ", raw_text).strip()
-        if cleaned:
-            pages_text.append(cleaned)
-    return "\n\n".join(pages_text)
+        page_texts.append(_clean_page_text(raw_text))
+
+    if _pdf_ocr_enabled():
+        candidates = [i for i, text in enumerate(page_texts) if _non_space_len(text) < OCR_MIN_TEXT_CHARS]
+        max_pages = _pdf_ocr_max_pages()
+        if len(candidates) > max_pages:
+            logger.warning(
+                "PDF OCR: %d pages lack a text layer; only the first %d are OCR'd (PDF_OCR_MAX_PAGES).",
+                len(candidates),
+                max_pages,
+            )
+            candidates = candidates[:max_pages]
+        if candidates:
+            ocr_texts = _ocr_pdf_pages(content, candidates)
+            for idx, ocr_raw in ocr_texts.items():
+                ocr_clean = _clean_page_text(ocr_raw)
+                if _non_space_len(ocr_clean) > _non_space_len(page_texts[idx]):
+                    page_texts[idx] = ocr_clean
+
+    return "\n\n".join(text for text in page_texts if text)
+
+
+def _clean_page_text(raw_text: str) -> str:
+    return re.sub(r"[ \t]+", " ", raw_text).strip()
+
+
+def _non_space_len(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+def _pdf_ocr_enabled() -> bool:
+    return os.getenv("PDF_OCR_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _pdf_ocr_max_pages() -> int:
+    raw = os.getenv("PDF_OCR_MAX_PAGES", "").strip()
+    if not raw:
+        return DEFAULT_PDF_OCR_MAX_PAGES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning("Invalid PDF_OCR_MAX_PAGES=%r; using default %d.", raw, DEFAULT_PDF_OCR_MAX_PAGES)
+        return DEFAULT_PDF_OCR_MAX_PAGES
+
+
+def _ocr_pdf_pages(content: bytes, page_indexes: list[int]) -> dict[int, str]:
+    """OCR the given 0-based PDF pages with PyMuPDF + Tesseract; returns {} if OCR is unavailable."""
+    try:
+        import pymupdf
+        import pytesseract
+        from PIL import Image
+    except ImportError as exc:
+        logger.warning("PDF OCR unavailable (pymupdf/pytesseract/Pillow not installed): %s", exc)
+        return {}
+
+    try:
+        installed = set(pytesseract.get_languages(config=""))
+    except Exception as exc:  # TesseractNotFoundError, broken install, etc.
+        logger.warning("PDF OCR unavailable (tesseract binary not usable): %s", exc)
+        return {}
+    langs = [lang for lang in OCR_PREFERRED_LANGS if lang in installed]
+    if not langs:
+        logger.warning("PDF OCR unavailable: none of %s tesseract languages installed.", "+".join(OCR_PREFERRED_LANGS))
+        return {}
+    if "mon" not in langs:
+        logger.warning("PDF OCR: tesseract 'mon' language missing; falling back to %s.", "+".join(langs))
+    lang = "+".join(langs)
+
+    results: dict[int, str] = {}
+    try:
+        doc = pymupdf.open(stream=content, filetype="pdf")
+    except Exception as exc:
+        logger.warning("PDF OCR: PyMuPDF could not open the document: %s", exc)
+        return {}
+    with doc:
+        for idx in page_indexes:
+            if idx < 0 or idx >= doc.page_count:
+                continue
+            try:
+                pix = doc[idx].get_pixmap(dpi=OCR_DPI, colorspace=pymupdf.csGRAY, alpha=False)
+                image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+                results[idx] = pytesseract.image_to_string(image, lang=lang, timeout=OCR_PAGE_TIMEOUT_SECONDS)
+            except Exception as exc:
+                logger.warning("PDF OCR failed on page %d: %s", idx + 1, exc)
+    return results

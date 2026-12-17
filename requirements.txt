@@ -17,6 +17,9 @@ alembic>=1.13.2
 celery>=5.4.0
 redis>=5.0.8
 pypdf>=4.3.1
+# OCR fallback for scanned PDFs (<2: 2.x pulls onnxruntime/pymupdf4llm, not needed for page rendering)
+pymupdf>=1.24.10,<2
+pytesseract>=0.3.10
 reportlab>=4.2.2
 PyJWT>=2.9.0
 passlib[bcrypt]>=1.7.4
