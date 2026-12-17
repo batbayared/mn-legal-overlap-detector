@@ -1,0 +1,1108 @@
+<!DOCTYPE html>
+<html lang="mn">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MN Legal Overlap Detector v2.1.0 · Системийн Архитектур ба Хэрэглэгчийн Гарын Авлага</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Onest:wght@400;500;600;700&family=Unbounded:wght@600;700;800&display=swap&subset=cyrillic,latin" rel="stylesheet" />
+  <style>
+    :root {
+      --canvas: #F8F6F1;
+      --card: #FFFFFF;
+      --warm: #EFECE4;
+      --navy: #0F223D;
+      --teal: #0E6B6E;
+      --gold: #B8862D;
+      --gold-dark: #8C6216;
+      --crimson: #B83232;
+      --slate: #536275;
+      --border: #DDD6C9;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #171D26;
+      font-family: 'Onest', -apple-system, BlinkMacSystemFont, sans-serif;
+      color: var(--navy);
+      -webkit-font-smoothing: antialiased;
+    }
+    #viewport {
+      position: fixed; inset: 0; overflow: hidden;
+    }
+    #stage {
+      position: absolute; top: 0; left: 0;
+      width: 1920px; height: 1080px;
+      transform-origin: top left;
+      background: var(--canvas);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+    }
+    .slide {
+      position: absolute; inset: 0;
+      width: 1920px; height: 1080px;
+      visibility: hidden;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease, visibility 0.25s ease;
+    }
+    .slide.active {
+      visibility: visible;
+      pointer-events: auto;
+    }
+    .slide.visible {
+      opacity: 1;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .slide, .progress-fill { transition: none !important; }
+    }
+    .pad {
+      width: 100%; height: 100%;
+      padding: 52px 96px 96px 96px;
+      display: flex; flex-direction: column;
+      justify-content: flex-start;
+      gap: 20px;
+    }
+    .slide-head {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      border-bottom: 2px solid var(--border);
+      padding-bottom: 12px;
+      gap: 24px;
+    }
+    .eyebrow {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 13.5px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--teal);
+      margin-bottom: 5px;
+    }
+    h1 {
+      font-family: 'Unbounded', sans-serif;
+      font-size: 42px; line-height: 1.15; font-weight: 800; color: var(--navy);
+      letter-spacing: -0.02em;
+    }
+    h2 {
+      font-family: 'Unbounded', sans-serif;
+      font-size: 30px; line-height: 1.2; font-weight: 700; color: var(--navy);
+      letter-spacing: -0.015em;
+    }
+    h3 {
+      font-family: 'Unbounded', sans-serif;
+      font-size: 19px; line-height: 1.3; font-weight: 700; color: var(--navy);
+      margin-bottom: 8px;
+    }
+    .subtitle {
+      font-size: 19px; line-height: 1.5; color: var(--slate); max-width: 1020px;
+    }
+    .tag-pill {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 13px; font-weight: 600;
+      background: var(--warm); color: var(--navy);
+      border: 1px solid var(--border);
+      padding: 7px 14px; border-radius: 999px; white-space: nowrap;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: stretch; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; align-items: stretch; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; align-items: stretch; }
+    .grid-hero { display: grid; grid-template-columns: 1.08fr 0.92fr; gap: 36px; align-items: center; flex: 1; }
+    .grid-55-45 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 26px; align-items: stretch; flex: 1; }
+    .grid-42-58 { display: grid; grid-template-columns: 0.82fr 1.18fr; gap: 26px; align-items: stretch; flex: 1; }
+    .card {
+      background: var(--card);
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 24px;
+      display: flex; flex-direction: column;
+    }
+    .card.warm { background: var(--warm); }
+    .card.gold-border { border-color: var(--gold); border-width: 2px; background: #FFFDF8; }
+    .card.crimson-border { border-color: #E3B5B5; background: #FFF9F9; }
+    .card.teal-border { border-color: #A8D2D3; background: #F7FCFC; }
+    .kpi-num {
+      font-family: 'Unbounded', sans-serif;
+      font-size: 34px; font-weight: 800; color: var(--navy); line-height: 1.1;
+    }
+    .kpi-num.teal { color: var(--teal); }
+    .kpi-num.gold { color: var(--gold-dark); }
+    .kpi-num.crimson { color: var(--crimson); }
+    .kpi-lbl { font-size: 14.5px; color: var(--slate); margin-top: 7px; line-height: 1.4; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+    .body-p { font-size: 16px; line-height: 1.5; color: #263549; }
+    .small-p { font-size: 14.5px; line-height: 1.45; color: var(--slate); }
+    ul.clean { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+    ul.clean li {
+      position: relative; padding-left: 18px; font-size: 15.5px; line-height: 1.45; color: #223044;
+    }
+    ul.clean li::before {
+      content: ""; position: absolute; left: 0; top: 8px;
+      width: 7px; height: 7px; border-radius: 2px; background: var(--teal);
+    }
+    table.tbl { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+    table.tbl th {
+      text-align: left; font-family: 'Onest', sans-serif; font-weight: 700;
+      font-size: 13px; color: var(--slate); text-transform: uppercase; letter-spacing: 0.04em;
+      padding: 10px 12px; border-bottom: 2px solid var(--navy); background: var(--warm);
+    }
+    table.tbl td {
+      padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; line-height: 1.4;
+    }
+    .badge {
+      display: inline-block; padding: 3px 9px; border-radius: 999px;
+      font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;
+    }
+    .badge.gold { background: #F6E9C8; color: #78500A; }
+    .badge.teal { background: #D7EFEF; color: #094D4F; }
+    .badge.crimson { background: #F7D8D8; color: #8A1E1E; }
+    .badge.navy { background: #E3E9F2; color: #0F223D; }
+    .img-frame {
+      background: var(--card); border: 1.5px solid var(--border); border-radius: 16px;
+      padding: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      overflow: hidden; gap: 8px;
+    }
+    .img-frame img {
+      width: 100%; height: auto; max-height: 610px; object-fit: contain;
+      border-radius: 10px; border: 1px solid var(--border);
+    }
+    .img-caption {
+      font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: var(--slate);
+    }
+    .diagram-box {
+      background: var(--card); border: 1.5px solid var(--border); border-radius: 16px;
+      padding: 12px 14px; flex: 1; display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+    }
+    .quote-box {
+      font-size: 14.5px; line-height: 1.5;
+      background: #FFF8E8; border-left: 4px solid var(--gold);
+      padding: 12px 16px; border-radius: 0 10px 10px 0; color: #4E370A;
+    }
+    .step-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 32px; height: 32px; border-radius: 8px;
+      background: var(--navy); color: #FFFFFF;
+      font-family: 'JetBrains Mono', monospace; font-size: 15px; font-weight: 700;
+      margin-bottom: 8px;
+    }
+    .compact h2 { font-size: 27px; }
+    .compact h3 { font-size: 17.5px; margin-bottom: 6px; }
+    .compact .card { padding: 16px 20px; }
+    .compact ul.clean { gap: 6px; }
+    .compact ul.clean li { font-size: 14.5px; }
+
+    /* Bottom Deck Chrome */
+    .deck-bar {
+      position: absolute; left: 96px; right: 96px; bottom: 20px; height: 48px;
+      display: flex; align-items: center; justify-content: space-between;
+      border-top: 1px solid var(--border); padding-top: 10px; z-index: 30;
+    }
+    .deck-brand {
+      font-family: 'JetBrains Mono', monospace; font-size: 13px; color: var(--slate);
+      display: flex; align-items: center; gap: 14px;
+    }
+    .progress-track {
+      width: 280px; height: 6px; background: var(--warm); border-radius: 999px; overflow: hidden;
+    }
+    .progress-fill { height: 100%; background: var(--teal); transition: width 0.25s ease; }
+    .nav-btns { display: flex; align-items: center; gap: 10px; }
+    .nav-btn {
+      font-family: 'Onest', sans-serif; font-size: 14px; font-weight: 600;
+      background: var(--card); color: var(--navy); border: 1.5px solid var(--border);
+      padding: 7px 14px; border-radius: 8px; cursor: pointer;
+    }
+    .nav-btn:hover { border-color: var(--navy); background: var(--warm); }
+    .slide-counter {
+      font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 700;
+      color: var(--navy); min-width: 72px; text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <div id="stage">
+
+      <!-- SLIDE 1: HERO -->
+      <section class="slide active visible" data-title="Нүүр">
+        <div class="pad">
+          <div class="grid-hero">
+            <div style="display:flex; flex-direction:column; gap:22px;">
+              <div>
+                <div class="eyebrow">Монгол Улсын Хууль Тогтоомжийн Шинжилгээний Систем · v2.1.0</div>
+                <h1>Системийн Архитектур ба Хэрэглэгчийн Гарын Авлага</h1>
+              </div>
+              <p class="subtitle">
+                Шинээр боловсруулж буй хуулийн төсөл болон захиргааны хэм хэмжээний дэд актыг Монгол Улсын хүчин төгөлдөр хуулиудын сантай автоматаар тулгаж, давхардал, зөрчил, хийдэл, ЗЗС боловсруулах нэгдсэн систем.
+              </p>
+              <div class="grid-2" style="gap:16px;">
+                <div class="card">
+                  <div class="kpi-num teal">720 / 130,022</div>
+                  <div class="kpi-lbl">Индекслэгдсэн хууль ба заалтын сан (<span class="mono">pgvector</span>)</div>
+                </div>
+                <div class="card">
+                  <div class="kpi-num">8 ангилал</div>
+                  <div class="kpi-lbl">Давхардал, хэм хэмжээ, эрэмблэл ба дотоод зөрчил</div>
+                </div>
+                <div class="card">
+                  <div class="kpi-num gold">13 шалгуур</div>
+                  <div class="kpi-lbl">5 суурь ХТтХ + 8 детерминист хийдлийн шалгалт (<span class="mono">0₮</span>)</div>
+                </div>
+                <div class="card gold-border">
+                  <div class="kpi-num">MNS 5140-2021</div>
+                  <div class="kpi-lbl">I–V бүлэгтэй албан ёсны DOCX, PDF болон Redline экспорт</div>
+                </div>
+              </div>
+            </div>
+            <div class="img-frame" style="height:640px;">
+              <img src="assets/ui_matrix_v21.png" alt="MN Legal Overlap Detector v2.1 5-хэмжээст матриц" style="max-height:575px;" />
+              <div class="img-caption">Системийн v2.1.0 бодит дэлгэц: 5-хэмжээст агуулгын матриц (ХЗДХС-84 / 3.1.3.б)</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 2: LEGAL BASIS & CORE ENGINE -->
+      <section class="slide" data-title="Эрх зүйн үндэслэл ба цөм">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">02 · Эрх зүйн үндэслэл ба мэдээллийн сангийн цөм</div>
+              <h2>Хүчин төгөлдөр хууль тогтоомжид суурилсан эрлийз хөдөлгүүр</h2>
+            </div>
+            <div class="tag-pill">postgresql_pgvector · baai/bge-m3</div>
+          </div>
+
+          <div class="grid-3">
+            <div class="card teal-border">
+              <div class="badge teal" style="align-self:flex-start; margin-bottom:10px;">Үндсэн хуулийн хүрээ</div>
+              <h3>ХТтХ, ЗГ-59 ба ЗЕХ-40</h3>
+              <ul class="clean">
+                <li><strong>ХТтХ (2015) 4, 28, 29, 30-р зүйл:</strong> Давхардалгүй, зөрчилгүй, шууд ишлэлтэй томьёолол ба дагалдах хуулийн шаардлага.</li>
+                <li><strong>ЗГ-ын 2016 оны 59-р тогтоол:</strong> Хуулийн төслийн бүтэц, хэрэгжүүлэх байгууллага, шилжилтийн аргачлал.</li>
+                <li><strong>ЗЕХ (2015) 40.2.3 ба 40.3:</strong> Дэд акт нь тусгайлан эрх олгосон хуулийн зүйл заалтад заавал үндэслэх зарчим.</li>
+              </ul>
+            </div>
+
+            <div class="card gold-border">
+              <div class="badge gold" style="align-self:flex-start; margin-bottom:10px;">Арга зүйн кодчилол</div>
+              <h3>ХЗДХС-84 ба ШУА-ийн шинжилгээ</h3>
+              <ul class="clean">
+                <li><strong>3.1.3.б (5-хэмжээст матриц):</strong> Үйл ажиллагаа, эрх зүйн байдал, эрх мэдэл, санхүүжилт, ХШҮ-хариуцлага.</li>
+                <li><strong>3.1.4 (Эрэмблэл):</strong> Үндсэн хууль, олон улсын гэрээ, суурь хууль, салбарын хууль, дэд актын шатлал.</li>
+                <li><strong>7.3.6 (1:1 Тулгалт):</strong> Хориглолт, үүрэг бүрийг хариуцлагын заалттай тулгаж тэгш бус хариуцлагыг илрүүлнэ.</li>
+              </ul>
+            </div>
+
+            <div class="card">
+              <div class="badge navy" style="align-self:flex-start; margin-bottom:10px;">Мэдээллийн сангийн төлөв</div>
+              <h3>Локал PostgreSQL 16 + pgvector</h3>
+              <ul class="clean">
+                <li><strong>130,022 заалт:</strong> 1024D <span class="mono">baai/bge-m3</span> вектор, HNSW индекс болон кирилл FTS GIN индекстэй (~2.0 GB).</li>
+                <li><strong>1,919 нэр томьёо:</strong> Хууль зүйн тодорхойлолтын толь.</li>
+                <li><strong>3,719 этгээд ба 8,261 холбоос:</strong> Төрийн байгууллагын бүрэн эрхийн мэдлэгийн граф (KG).</li>
+                <li><strong>0₮ детерминист цөм:</strong> Нэмэлт AI дуудалтгүйгээр шууд ажиллана.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="quote-box">
+            <strong>Дэлгэцийн 🟢 postgresql_pgvector · baai/bge-m3 тэмдэглэгээний утга:</strong> Оруулах төслийг <span class="mono">baai/bge-m3</span> олон хэлний загвараар утгачлан векторжуулж, PostgreSQL 16 вектор сантай миллисекундэд тулгахад систем бэлэн байгааг илтгэнэ.
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 3: ARCHITECTURE DIAGRAM -->
+      <section class="slide" data-title="1. Системийн ерөнхий архитектур">
+        <div class="pad" style="gap:14px;">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">03 · Системийн архитектур диаграмм</div>
+              <h2>1. Системийн Ерөнхий Архитектур ба Мэдээллийн Урсгал</h2>
+            </div>
+            <div class="tag-pill">5 давхаргат эрлийз систем</div>
+          </div>
+
+          <div class="diagram-box" style="padding:18px 20px;">
+            <svg viewBox="0 0 1728 730" width="100%" height="100%" aria-label="Системийн Ерөнхий Архитектур ба Мэдээллийн Урсгал">
+              <defs>
+                <marker id="arrDark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F223D"/>
+                </marker>
+                <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0E6B6E"/>
+                </marker>
+                <marker id="arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8C6216"/>
+                </marker>
+              </defs>
+
+              <!-- TIER 1: CORPUS SYNC (TOP ROW) -->
+              <rect x="14" y="10" width="1700" height="126" rx="14" fill="#F7FCFC" stroke="#A8D2D3" stroke-width="2"/>
+              <text x="32" y="34" font-family="JetBrains Mono,monospace" font-size="13" font-weight="700" fill="#0E6B6E">1. ХУУЛИЙН САН БҮРДҮҮЛЭХ УРСГАЛ (CORPUS SYNC · 720 ХУУЛЬ)</text>
+
+              <rect x="34" y="48" width="290" height="72" rx="10" fill="#FFFFFF" stroke="#0E6B6E" stroke-width="1.8"/>
+              <text x="179" y="76" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="15" font-weight="700" fill="#0F223D">Legalinfo.mn</text>
+              <text x="179" y="100" text-anchor="middle" font-family="Onest,sans-serif" font-size="13.5" fill="#536275">Хүчин төгөлдөр хуулиуд</text>
+
+              <line x1="324" y1="84" x2="380" y2="84" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#arrTeal)"/>
+
+              <rect x="386" y="48" width="320" height="72" rx="10" fill="#FFFFFF" stroke="#0E6B6E" stroke-width="1.8"/>
+              <text x="546" y="76" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#0F223D">Crawler ба Cleaner</text>
+              <text x="546" y="100" text-anchor="middle" font-family="Onest,sans-serif" font-size="13.5" fill="#536275">HTML/DOCX цэвэрлэгээ · Hash Sync</text>
+
+              <line x1="706" y1="84" x2="762" y2="84" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#arrTeal)"/>
+
+              <rect x="768" y="48" width="340" height="72" rx="10" fill="#FFFFFF" stroke="#0E6B6E" stroke-width="1.8"/>
+              <text x="938" y="76" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14" font-weight="700" fill="#0F223D">ExtendedLegalParser</text>
+              <text x="938" y="100" text-anchor="middle" font-family="Onest,sans-serif" font-size="13.5" fill="#536275">Бүлэг · Зүйл · Хэсэг · Заалт · Хавсралт</text>
+
+              <line x1="1108" y1="84" x2="1164" y2="84" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#arrTeal)"/>
+
+              <rect x="1170" y="48" width="220" height="72" rx="10" fill="#FFFFFF" stroke="#0E6B6E" stroke-width="1.8"/>
+              <text x="1280" y="76" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="14" font-weight="700" fill="#0E6B6E">baai/bge-m3</text>
+              <text x="1280" y="100" text-anchor="middle" font-family="Onest,sans-serif" font-size="13.5" fill="#536275">1024D векторжуулалт</text>
+
+              <line x1="1390" y1="84" x2="1446" y2="84" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#arrTeal)"/>
+
+              <rect x="1452" y="48" width="242" height="72" rx="10" fill="#0F223D"/>
+              <text x="1573" y="76" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">PostgreSQL 16</text>
+              <text x="1573" y="100" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" fill="#A8D2D3">pgvector HNSW + GIN + KG</text>
+
+              <!-- TIER 2 & TIER 3 (MIDDLE ROW) -->
+              <rect x="14" y="154" width="760" height="148" rx="14" fill="#FFFFFF" stroke="#DDD6C9" stroke-width="2"/>
+              <text x="32" y="180" font-family="JetBrains Mono,monospace" font-size="13" font-weight="700" fill="#0F223D">2. ОРОЛТ БА ХАМГААЛАЛТ (API GATEWAY)</text>
+
+              <rect x="30" y="198" width="165" height="86" rx="10" fill="#EFECE4" stroke="#DDD6C9" stroke-width="1.5"/>
+              <text x="112" y="232" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14" font-weight="700" fill="#0F223D">Хэрэглэгч</text>
+              <text x="112" y="254" text-anchor="middle" font-family="Onest,sans-serif" font-size="13" fill="#536275">DOCX / PDF / Текст</text>
+              <text x="112" y="272" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11.5" fill="#0E6B6E">+ Баримтын төрөл</text>
+
+              <line x1="195" y1="241" x2="225" y2="241" stroke="#0F223D" stroke-width="2" marker-end="url(#arrDark)"/>
+
+              <rect x="230" y="198" width="150" height="86" rx="10" fill="#FFFFFF" stroke="#0F223D" stroke-width="1.8"/>
+              <text x="305" y="232" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14" font-weight="700" fill="#0F223D">Web UI</text>
+              <text x="305" y="254" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">5 таб · Diff · HITL</text>
+              <text x="305" y="272" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">MNS 5140 экспорт</text>
+
+              <line x1="380" y1="241" x2="410" y2="241" stroke="#0F223D" stroke-width="2" marker-end="url(#arrDark)"/>
+
+              <rect x="415" y="198" width="175" height="86" rx="10" fill="#FFFFFF" stroke="#0F223D" stroke-width="1.8"/>
+              <text x="502" y="230" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14" font-weight="700" fill="#0F223D">FastAPI</text>
+              <text x="502" y="252" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">JWT/ДАН · RBAC</text>
+              <text x="502" y="270" text-anchor="middle" font-family="Onest,sans-serif" font-size="12" fill="#B83232">XXE/Zip-bomb шалгалт</text>
+
+              <line x1="590" y1="241" x2="620" y2="241" stroke="#0F223D" stroke-width="2" marker-end="url(#arrDark)"/>
+
+              <rect x="625" y="198" width="132" height="86" rx="10" fill="#FFFDF8" stroke="#B8862D" stroke-width="2"/>
+              <text x="691" y="230" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="13.5" font-weight="700" fill="#8C6216">Celery</text>
+              <text x="691" y="252" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Redis Queue</text>
+              <text x="691" y="270" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="11.5" fill="#0E6B6E">SSE Stream</text>
+
+              <!-- TIER 3: 2-STAGE RETRIEVAL -->
+              <rect x="794" y="154" width="920" height="148" rx="14" fill="#FFFDF8" stroke="#B8862D" stroke-width="2"/>
+              <text x="814" y="180" font-family="JetBrains Mono,monospace" font-size="13" font-weight="700" fill="#8C6216">3. ТӨСӨЛ БОЛОВСРУУЛАХ БА 2-ШАТЛАЛТ ХАЙЛТ (RETRIEVAL + RERANKER)</text>
+
+              <line x1="757" y1="241" x2="812" y2="241" stroke="#8C6216" stroke-width="2.2" marker-end="url(#arrGold)"/>
+
+              <rect x="818" y="198" width="215" height="86" rx="10" fill="#FFFFFF" stroke="#B8862D" stroke-width="1.8"/>
+              <text x="925" y="230" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="13.5" font-weight="700" fill="#0F223D">Бүтэц &amp; Төрөл</text>
+              <text x="925" y="252" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Хуулийн төсөл эсвэл</text>
+              <text x="925" y="270" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Дэд акт (тушаал/журам)</text>
+
+              <line x1="1033" y1="241" x2="1063" y2="241" stroke="#8C6216" stroke-width="2" marker-end="url(#arrGold)"/>
+
+              <rect x="1068" y="198" width="180" height="86" rx="10" fill="#FFFFFF" stroke="#B8862D" stroke-width="1.8"/>
+              <text x="1158" y="230" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="13.5" font-weight="700" fill="#0E6B6E">baai/bge-m3</text>
+              <text x="1158" y="254" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Заалт бүрийн</text>
+              <text x="1158" y="272" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">контекст вектор</text>
+
+              <line x1="1248" y1="241" x2="1278" y2="241" stroke="#8C6216" stroke-width="2" marker-end="url(#arrGold)"/>
+
+              <rect x="1283" y="198" width="205" height="86" rx="10" fill="#FFFFFF" stroke="#0E6B6E" stroke-width="1.8"/>
+              <text x="1385" y="230" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="13.5" font-weight="700" fill="#0E6B6E">Hybrid Хайлт</text>
+              <text x="1385" y="254" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Cosine + Lexical +</text>
+              <text x="1385" y="272" text-anchor="middle" font-family="Onest,sans-serif" font-size="12.5" fill="#536275">Нэр томьёоны тулгалт</text>
+
+              <!-- PG -> Hybrid connection -->
+              <path d="M 1573 120 L 1573 142 L 1385 142 L 1385 192" fill="none" stroke="#0E6B6E" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arrTeal)"/>
+
+              <line x1="1488" y1="241" x2="1516" y2="241" stroke="#8C6216" stroke-width="2" marker-end="url(#arrGold)"/>
+
+              <rect x="1522" y="198" width="174" height="86" rx="10" fill="#0F223D"/>
+              <text x="1609" y="230" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="13.5" font-weight="700" fill="#FFFFFF">Reranker</text>
+              <text x="1609" y="254" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12.5" fill="#F2D79A">~59% хос шүүнэ</text>
+              <text x="1609" y="272" text-anchor="middle" font-family="Onest,sans-serif" font-size="12" fill="#DCE5F2">LLM зардал бууруулна</text>
+
+              <!-- TIER 4: 5 PARALLEL ANALYSES -->
+              <rect x="14" y="324" width="1700" height="222" rx="14" fill="#EFECE4" stroke="#DDD6C9" stroke-width="2"/>
+              <text x="32" y="350" font-family="JetBrains Mono,monospace" font-size="13" font-weight="700" fill="#0F223D">4. ЗЭРЭГЦЭЭ 5 ХУУЛЬ ЗҮЙН ШИНЖИЛГЭЭ (OPENROUTER / ON-PREM AI + v2.1 ДЕТЕРМИНИСТ 0₮)</text>
+
+              <!-- Feed lines from Tier 3 into Tier 4 -->
+              <path d="M 1609 284 L 1609 312 L 185 312 L 185 362" fill="none" stroke="#8C6216" stroke-width="2" marker-end="url(#arrGold)"/>
+              <path d="M 925 284 L 925 312 L 520 312 L 520 362" fill="none" stroke="#0F223D" stroke-width="2" marker-end="url(#arrDark)"/>
+              <path d="M 925 312 L 860 312 L 860 362" fill="none" stroke="#0E6B6E" stroke-width="2" marker-end="url(#arrTeal)"/>
+              <path d="M 925 312 L 1200 312 L 1200 362" fill="none" stroke="#0F223D" stroke-width="2" marker-end="url(#arrDark)"/>
+
+              <rect x="30" y="368" width="310" height="162" rx="12" fill="#FFFFFF" stroke="#B83232" stroke-width="2"/>
+              <text x="48" y="396" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#B83232">1. Давхардал ба Зөрчил</text>
+              <text x="48" y="422" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 8 ангилал (ХТтХ 29, 30)</text>
+              <text x="48" y="444" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Эрэмблэл (3.1.4) ба Ишлэл</text>
+              <text x="48" y="466" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Жишиг &amp; Салбарын хамгаалалт</text>
+              <text x="48" y="510" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#B83232">AI Auditor + Sanitizer</text>
+
+              <rect x="365" y="368" width="310" height="162" rx="12" fill="#FFFFFF" stroke="#0F223D" stroke-width="2"/>
+              <text x="383" y="396" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#0F223D">2. Хуулийн Хийдэл (13)</text>
+              <text x="383" y="422" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 5 суурь ХТтХ хийдэл</text>
+              <text x="383" y="444" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 8 v2.1 детерминист шалгуур</text>
+              <text x="383" y="466" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Буруу ишлэл, тунхаглал, сан</text>
+              <text x="383" y="510" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#0E6B6E">LegalGapDetector</text>
+
+              <rect x="700" y="368" width="320" height="162" rx="12" fill="#F7FCFC" stroke="#0E6B6E" stroke-width="2.5"/>
+              <text x="718" y="396" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#0E6B6E">3. v2.1 Арга зүйн Матриц</text>
+              <text x="718" y="422" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 5-хэмжээст матриц (3.1.3.б)</text>
+              <text x="718" y="444" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 7.3.6 Хориглолт ↔ Хариуцлага</text>
+              <text x="718" y="466" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Дэд акт ЗЕХ 40.2.3 &amp; 40.3</text>
+              <text x="718" y="510" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#0E6B6E">100% Детерминист (0₮)</text>
+
+              <rect x="1045" y="368" width="310" height="162" rx="12" fill="#FFFFFF" stroke="#0F223D" stroke-width="2"/>
+              <text x="1063" y="396" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#0F223D">4. Мэдлэгийн Граф (KG)</text>
+              <text x="1063" y="422" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• 3,719 этгээдийн бүрэн эрх</text>
+              <text x="1063" y="444" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Чиг үүргийн мөргөлдөөн</text>
+              <text x="1063" y="466" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Олон шатлалт нөлөөлөл</text>
+              <text x="1063" y="510" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#0F223D">KnowledgeGraphAnalyzer</text>
+
+              <line x1="340" y1="450" x2="365" y2="450" stroke="#DDD6C9" stroke-width="1"/>
+              <path d="M 185 530 L 185 540 L 1540 540 L 1540 530" fill="none" stroke="#8C6216" stroke-width="1.8" stroke-dasharray="4,3"/>
+
+              <rect x="1380" y="368" width="314" height="162" rx="12" fill="#FFFDF8" stroke="#B8862D" stroke-width="2"/>
+              <text x="1398" y="396" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#8C6216">5. ЗЗС ба Дагалдах Хууль</text>
+              <text x="1398" y="422" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Төсөлд оруулах ЗЗС санал</text>
+              <text x="1398" y="444" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Хүчин төгөлдөр хуулийн өөрчлөлт</text>
+              <text x="1398" y="466" font-family="Onest,sans-serif" font-size="13.5" fill="#263549">• Хууль зүйн үндэслэлтэй</text>
+              <text x="1398" y="510" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#8C6216">ZZSCompanionGenerator</text>
+
+              <!-- TIER 5: OUTPUT & EXPORT -->
+              <rect x="14" y="570" width="1700" height="142" rx="14" fill="#FFFFFF" stroke="#0F223D" stroke-width="2"/>
+              <text x="32" y="596" font-family="JetBrains Mono,monospace" font-size="13" font-weight="700" fill="#0F223D">5. ТАЙЛАН, ХЯНАЛТ БА ЭКСПОРТ (JSON + POSTGRES ТҮҮХ + АЛБАН БИЧИГ)</text>
+
+              <line x1="860" y1="546" x2="860" y2="570" stroke="#0F223D" stroke-width="2.5" marker-end="url(#arrDark)"/>
+
+              <rect x="34" y="612" width="380" height="82" rx="10" fill="#0F223D"/>
+              <text x="224" y="644" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#FFFFFF">Нэгдсэн Аудитын Тайлан</text>
+              <text x="224" y="670" text-anchor="middle" font-family="Onest,sans-serif" font-size="13" fill="#DCE5F2">JSON · audit_runs Түүх · v1/v2 харьцуулалт</text>
+
+              <line x1="414" y1="653" x2="464" y2="653" stroke="#0F223D" stroke-width="2.2" marker-end="url(#arrDark)"/>
+
+              <rect x="470" y="612" width="390" height="82" rx="10" fill="#F7FCFC" stroke="#0E6B6E" stroke-width="2"/>
+              <text x="665" y="644" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#0E6B6E">Web UI (5 Таб + HITL Хяналт)</text>
+              <text x="665" y="670" text-anchor="middle" font-family="Onest,sans-serif" font-size="13" fill="#263549">Diff · Хийдэл · KG · ЗЗС · 5D Матриц · Баталгаажуулалт</text>
+
+              <line x1="860" y1="653" x2="910" y2="653" stroke="#0F223D" stroke-width="2.2" marker-end="url(#arrDark)"/>
+
+              <rect x="916" y="612" width="390" height="82" rx="10" fill="#FFFDF8" stroke="#B8862D" stroke-width="2"/>
+              <text x="1111" y="644" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#8C6216">MNS 5140-2021 Албан Тайлан</text>
+              <text x="1111" y="670" text-anchor="middle" font-family="Onest,sans-serif" font-size="13" fill="#263549">A4 Стандарт · I–V Бүлэгтэй DOCX ба Кирилл PDF</text>
+
+              <line x1="1306" y1="653" x2="1356" y2="653" stroke="#0F223D" stroke-width="2.2" marker-end="url(#arrDark)"/>
+
+              <rect x="1362" y="612" width="332" height="82" rx="10" fill="#FFF9F9" stroke="#B83232" stroke-width="2"/>
+              <text x="1528" y="644" text-anchor="middle" font-family="Unbounded,sans-serif" font-size="14.5" font-weight="700" fill="#B83232">Redline .docx Файл</text>
+              <text x="1528" y="670" text-anchor="middle" font-family="Onest,sans-serif" font-size="13" fill="#263549">Word Comments &amp; Шинэ найруулга</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 4: LIVE AUDIT SEQUENCE DIAGRAM -->
+      <section class="slide" data-title="2. Нэг төсөл шалгах дараалал">
+        <div class="pad" style="gap:14px;">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">04 · Гүйцэтгэлийн дараалал (Sequence Diagram)</div>
+              <h2>2. Нэг Төсөл Шалгах Алхамчилсан Дараалал (Live Audit Sequence)</h2>
+            </div>
+            <div class="tag-pill">SSE Шууд Явц + 0₮ Детерминист</div>
+          </div>
+
+          <div class="diagram-box" style="padding:18px 20px;">
+            <svg viewBox="0 0 1728 730" width="100%" height="100%" aria-label="Нэг Төсөл Шалгах Алхамчилсан Дараалал">
+              <defs>
+                <marker id="seqArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F223D"/>
+                </marker>
+                <marker id="seqTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0E6B6E"/>
+                </marker>
+                <marker id="seqGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8C6216"/>
+                </marker>
+              </defs>
+
+              <!-- 7 Actor Boxes (Top) & Lifelines -->
+              <!-- x centers: 115, 355, 600, 845, 1095, 1345, 1595 -->
+              <g font-family="Unbounded,sans-serif" font-size="13" font-weight="700" text-anchor="middle">
+                <rect x="20" y="12" width="190" height="50" rx="10" fill="#EFECE4" stroke="#0F223D" stroke-width="2"/>
+                <text x="115" y="42" fill="#0F223D">Хэрэглэгч / Хуульч</text>
+
+                <rect x="260" y="12" width="190" height="50" rx="10" fill="#FFFFFF" stroke="#0F223D" stroke-width="2"/>
+                <text x="355" y="42" fill="#0F223D">Web UI (Browser)</text>
+
+                <rect x="505" y="12" width="190" height="50" rx="10" fill="#FFFFFF" stroke="#0F223D" stroke-width="2"/>
+                <text x="600" y="42" fill="#0F223D">FastAPI + Security</text>
+
+                <rect x="750" y="12" width="190" height="50" rx="10" fill="#FFFDF8" stroke="#B8862D" stroke-width="2"/>
+                <text x="845" y="42" fill="#8C6216">Celery + Redis</text>
+
+                <rect x="1000" y="12" width="190" height="50" rx="10" fill="#F7FCFC" stroke="#0E6B6E" stroke-width="2"/>
+                <text x="1095" y="42" fill="#0E6B6E">PostgreSQL pgvector</text>
+
+                <rect x="1245" y="12" width="200" height="50" rx="10" fill="#F7FCFC" stroke="#0E6B6E" stroke-width="2"/>
+                <text x="1345" y="42" fill="#0E6B6E">v2.1 Хөдөлгүүр (0₮)</text>
+
+                <rect x="1495" y="12" width="210" height="50" rx="10" fill="#0F223D"/>
+                <text x="1600" y="42" fill="#FFFFFF">OpenRouter / On-Prem</text>
+              </g>
+
+              <!-- Vertical Dashed Lifelines -->
+              <g stroke="#CBD5E1" stroke-width="2" stroke-dasharray="6,5">
+                <line x1="115" y1="62" x2="115" y2="710"/>
+                <line x1="355" y1="62" x2="355" y2="710"/>
+                <line x1="600" y1="62" x2="600" y2="710"/>
+                <line x1="845" y1="62" x2="845" y2="710"/>
+                <line x1="1095" y1="62" x2="1095" y2="710"/>
+                <line x1="1345" y1="62" x2="1345" y2="710"/>
+                <line x1="1600" y1="62" x2="1600" y2="710"/>
+              </g>
+
+              <!-- Step 1: Upload -->
+              <line x1="115" y1="98" x2="348" y2="98" stroke="#0F223D" stroke-width="2.2" marker-end="url(#seqArr)"/>
+              <text x="232" y="90" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0F223D">1. DOCX/PDF/Текст + Төрөл сонгох</text>
+
+              <!-- Step 2: POST job -->
+              <line x1="355" y1="134" x2="593" y2="134" stroke="#0F223D" stroke-width="2.2" marker-end="url(#seqArr)"/>
+              <text x="475" y="126" text-anchor="middle" font-size="13" font-family="JetBrains Mono,monospace" fill="#0F223D">2. POST /api/v1/jobs/audit</text>
+
+              <!-- Step 3: Security check self -->
+              <rect x="606" y="142" width="215" height="30" rx="6" fill="#FFF9F9" stroke="#B83232" stroke-width="1.2"/>
+              <text x="713" y="162" text-anchor="middle" font-size="12.5" font-weight="600" fill="#B83232">3. JWT/RBAC + Квот + XXE шалгалт</text>
+
+              <!-- Step 4: Queue job -->
+              <line x1="600" y1="202" x2="838" y2="202" stroke="#8C6216" stroke-width="2.2" marker-end="url(#seqGold)"/>
+              <text x="720" y="193" text-anchor="middle" font-size="13" font-weight="600" fill="#8C6216">4. Даалгавар үүсгэж job_id буцаах</text>
+
+              <!-- Step 5: SSE Connect -->
+              <line x1="355" y1="226" x2="593" y2="226" stroke="#0E6B6E" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#seqTeal)"/>
+              <text x="475" y="218" text-anchor="middle" font-size="12.5" font-family="JetBrains Mono,monospace" fill="#0E6B6E">5. GET /jobs/{id}/stream (SSE)</text>
+
+              <!-- Step 6: Parse & detect doc type -->
+              <line x1="845" y1="262" x2="1338" y2="262" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#seqTeal)"/>
+              <text x="1095" y="254" text-anchor="middle" font-size="13" font-weight="600" fill="#0E6B6E">6. Цэвэрлэх, бүтэцлэх, document_type (Хууль / Дэд акт) таних</text>
+
+              <!-- Step 7: Embed draft -->
+              <line x1="845" y1="298" x2="1593" y2="298" stroke="#0F223D" stroke-width="2.2" marker-end="url(#seqArr)"/>
+              <text x="1220" y="290" text-anchor="middle" font-size="13" font-weight="600" fill="#0F223D">7. Төслийн заалтуудыг baai/bge-m3 1024D вектор болгох</text>
+
+              <!-- LOOP BOX: Per provision pgvector + SSE -->
+              <rect x="330" y="316" width="795" height="92" rx="10" fill="rgba(14,107,110,0.06)" stroke="#0E6B6E" stroke-width="1.8" stroke-dasharray="6,4"/>
+              <rect x="330" y="316" width="160" height="24" rx="5" fill="#0E6B6E"/>
+              <text x="410" y="333" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="12" font-weight="700" fill="#FFFFFF">LOOP: ЗААЛТ БҮРЭЭР</text>
+
+              <line x1="845" y1="358" x2="1088" y2="358" stroke="#0E6B6E" stroke-width="2.2" marker-end="url(#seqTeal)"/>
+              <text x="970" y="350" text-anchor="middle" font-size="13" font-weight="600" fill="#0E6B6E">8. pgvector HNSW + Lexical + Нэр томьёо хайх</text>
+
+              <line x1="845" y1="392" x2="362" y2="392" stroke="#0E6B6E" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#seqTeal)"/>
+              <text x="605" y="384" text-anchor="middle" font-size="13" font-weight="600" fill="#0E6B6E">9. SSE явц: "45/120 заалт шалгагдлаа..."</text>
+
+              <!-- Step 10: Reranker & LLM Overlap Audit -->
+              <rect x="755" y="422" width="180" height="28" rx="6" fill="#EFECE4" stroke="#B8862D" stroke-width="1.2"/>
+              <text x="845" y="440" text-anchor="middle" font-size="12" font-weight="700" fill="#8C6216">10. Reranker (~59% шүүх)</text>
+
+              <line x1="845" y1="472" x2="1593" y2="472" stroke="#0F223D" stroke-width="2.2" marker-end="url(#seqArr)"/>
+              <text x="1220" y="464" text-anchor="middle" font-size="13" font-weight="600" fill="#0F223D">11. Давхардал ба Зөрчлийн AI аудит (2-шатлалт эсвэл сонгосон модель)</text>
+
+              <!-- Step 12: Deterministic 0 MNT Analysis -->
+              <line x1="845" y1="510" x2="1338" y2="510" stroke="#0E6B6E" stroke-width="2.5" marker-end="url(#seqTeal)"/>
+              <text x="1095" y="502" text-anchor="middle" font-size="13" font-weight="700" fill="#0E6B6E">12. 0₮ v2.1 Шинжилгээ: 5D Матриц · 7.3.6 · ЗЕХ-40 · 13 Хийдэл</text>
+
+              <!-- Step 13: Gap verify & ZZS -->
+              <line x1="845" y1="548" x2="1593" y2="548" stroke="#0F223D" stroke-width="2" marker-end="url(#seqArr)"/>
+              <text x="1220" y="540" text-anchor="middle" font-size="13" font-weight="600" fill="#0F223D">13. Хийдэл баталгаажуулалт + ЗЗС / Дагалдах хуулийн найруулга</text>
+
+              <!-- Step 14: KG + Save DB -->
+              <line x1="845" y1="586" x2="1088" y2="586" stroke="#8C6216" stroke-width="2.2" marker-end="url(#seqGold)"/>
+              <text x="970" y="578" text-anchor="middle" font-size="13" font-weight="600" fill="#8C6216">14. KG мөргөлдөөн + Тайлан &amp; Audit Log хадгалах</text>
+
+              <!-- Step 15: SSE Completed -->
+              <line x1="845" y1="624" x2="362" y2="624" stroke="#0E6B6E" stroke-width="2.5" marker-end="url(#seqTeal)"/>
+              <text x="605" y="616" text-anchor="middle" font-size="13" font-weight="700" fill="#0E6B6E">15. SSE completed: Бүрэн JSON тайлан (5 таб)</text>
+
+              <!-- Step 16: Display to User & Export -->
+              <line x1="355" y1="664" x2="122" y2="664" stroke="#0F223D" stroke-width="2.5" marker-end="url(#seqArr)"/>
+              <text x="238" y="656" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0F223D">16. Diff, 5D Матриц харах · HITL · MNS 5140 экспорт</text>
+
+              <rect x="20" y="678" width="1685" height="36" rx="8" fill="#FFF8E8" stroke="#B8862D" stroke-width="1.2"/>
+              <text x="862" y="701" text-anchor="middle" font-size="13.5" font-weight="600" fill="#5F430C">Төлбөргүй горим («AI шинжээч» унтраах эсвэл «✨ Демо горим»): 7, 11, 13-р алхам руу гарахгүй бөгөөд 0₮ зардлаар бүх бүтцийн болон v2.1 шинжилгээг хийнэ.</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 5: GUIDE STEP 1 (AUTH, ROLES, UPLOAD) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 1">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">05 · Хэрхэн ашиглах гарын авлага · Алхам 1</div>
+              <h2>Системд нэвтрэх, эрхийн түвшин ба Төсөл оруулах 3 хэлбэр</h2>
+            </div>
+            <div class="tag-pill">JWT · ДАН SSO · Anti-XXE / Zip-bomb</div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>1. Нэвтрэх ба Эрхийн түвшин (RBAC)</h3>
+              <p class="body-p" style="margin-bottom:12px;">Хамгаалагдсан орчинд баруун дээд буланд байрлах <strong>🔐 Нэвтрэх</strong> товчоор нэвтэрнэ. Хэрэглэгчийн нэр/нууц үг эсвэл төрийн нэгдсэн <strong>ДАН SSO</strong> ашиглана.</p>
+              <table class="tbl">
+                <thead>
+                  <tr><th>Эрхийн түвшин</th><th>Зөвшөөрөгдөх үйлдэл</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="badge navy">reader</span><br /><span class="small-p">Уншигч</span></td>
+                    <td>Хуулийн сан харах, төсөл шалгах, түүх болон хувилбар харьцуулах, MNS 5140 / Redline экспорт татах.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="badge teal">lawyer</span><br /><span class="small-p">Хуульч-Шинжээч</span></td>
+                    <td>Уншигчийн бүх эрх + илэрцийг Баталгаажуулах / Хуурамч илэрц гэж тэмдэглэх (HITL), санд хууль нэмэх.</td>
+                  </tr>
+                  <tr>
+                    <td><span class="badge gold">admin</span><br /><span class="small-p">Админ</span></td>
+                    <td>Бүх эрх + хэрэглэгч удирдах, квот тогтоох, системийн аудитын лог ба өгөгдлийн санг удирдах.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="card warm">
+              <h3>2. Төсөл оруулах 3 сонголт</h3>
+              <div style="display:flex; flex-direction:column; gap:14px; margin-top:6px;">
+                <div class="card" style="padding:16px 18px;">
+                  <div style="display:flex; align-items:center; gap:12px; margin-bottom:6px;">
+                    <span class="badge teal">Арга 1</span>
+                    <strong>Word файл (.docx) чирж оруулах</strong>
+                  </div>
+                  <p class="small-p">Microsoft Word файлыг чирэх буюу сонгоно. Хавсралт хүснэгт, илүү толгой/хөл тэмдэглэл, нэмэлт өөрчлөлтийн зүүлт тайлбарыг цэвэрлэнэ.</p>
+                </div>
+
+                <div class="card" style="padding:16px 18px;">
+                  <div style="display:flex; align-items:center; gap:12px; margin-bottom:6px;">
+                    <span class="badge gold">Арга 2</span>
+                    <strong>PDF баримт (.pdf) оруулах</strong>
+                  </div>
+                  <p class="small-p">Хүчин төгөлдөр PDF төслөөс текстийг задлан зүйл, хэсэг, заалтаар ангилж шалгана.</p>
+                </div>
+
+                <div class="card" style="padding:16px 18px;">
+                  <div style="display:flex; align-items:center; gap:12px; margin-bottom:6px;">
+                    <span class="badge navy">Арга 3</span>
+                    <strong>Текст хуулж шууд шалгах</strong>
+                  </div>
+                  <p class="small-p">«Текст хуулах» табыг сонгон гарчиг болон зүйл заалтыг (доод тал нь 10 тэмдэгт) шууд буулган шалгана.</p>
+                </div>
+              </div>
+              <p class="small-p" style="margin-top:12px;"><strong>Хамгаалалт:</strong> Файл бүрд Magic bytes, хэмжээний хязгаар, XML/XXE болон zip-bomb шалгалт автоматаар хийгдэнэ.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 6: GUIDE STEP 2 (SETTINGS & LAUNCH) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 2">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">06 · Хэрхэн ашиглах гарын авлага · Алхам 2</div>
+              <h2>Шалгалтын параметр тохируулах ба Аудит эхлүүлэх</h2>
+            </div>
+            <div class="tag-pill">Баримтын төрөл · Босго · SSE явц</div>
+          </div>
+
+          <div class="grid-42-58">
+            <div class="card" style="justify-content:space-between; gap:12px;">
+              <div>
+                <h3>Хяналтын тохиргоо</h3>
+                <ul class="clean">
+                  <li><strong>Баримтын төрөл (v2.1):</strong> <span class="mono">Автомат таних</span>, эсвэл <span class="mono">Хуулийн төсөл (УИХ)</span>, эсвэл <span class="mono">Дэд акт / ЗХХА</span> (ЗГТ, сайдын тушаал, журам) гэж сонгоно. Дэд акт дээр ЗЕХ 40.2.3 шалгалт идэвхжинэ.</li>
+                  <li><strong>Салбарын шүүлтүүр:</strong> Байгаль орчин, Татвар ба санхүү, Төрийн алба зэрэг салбараар хайлтаа нарийвчилж болно.</li>
+                  <li><strong>Төсөөтэй байдлын босго (0.62):</strong> Өсгөхөд зөвхөн маш ойр заалтууд шүүгдэнэ; бууруулахад өргөн хүрээнд харьцуулна.</li>
+                  <li><strong>AI загвар ба Зардалгүй горим:</strong> Үндсэн загвар эсвэл <span class="mono">GPT-6.2 Sol / Claude Opus 5.5 / Qwen 3.8</span> сонгоно. Төлбөргүй шалгах бол AI чагтыг авна.</li>
+                  <li><strong>Шууд явцын горим (SSE):</strong> Урт төслийг timeout гацалтгүйгээр заалт бүрээр бодит цаг хугацаанд шалгана.</li>
+                </ul>
+              </div>
+              <div class="quote-box">
+                <strong>✨ Демо горим:</strong> Файл оруулахгүйгээр нэг товшилтоор v2.1 шинжилгээ, Diff болон 5D матрицыг <strong>0₮ зардлаар</strong> туршиж үзнэ.
+              </div>
+            </div>
+
+            <div class="img-frame">
+              <img src="assets/ui_dashboard.png" alt="Системийн үндсэн дэлгэц ба тохиргооны самбар" />
+              <div class="img-caption">Үндсэн дэлгэц: Файл оруулах хэсэг, тохиргоо болон KPI үзүүлэлтийн самбар</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 7: GUIDE STEP 3 (TAB 1 DIFF & 8 OVERLAP TYPES) -->
+      <section class="slide compact" data-title="Гарын авлага · Алхам 3">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">07 · Хэрхэн ашиглах гарын авлага · Үр дүн унших (Таб 1)</div>
+              <h2>Давхардал ба Зөрчлийн 8 ангилал · Side-by-Side Diff</h2>
+            </div>
+            <div class="tag-pill">ХТтХ 29–30 · ХЗДХС-84</div>
+          </div>
+
+          <div class="grid-55-45">
+            <div style="display:flex; flex-direction:column; gap:14px;">
+              <div class="card">
+                <h3>Илэрцийн 8 ангилал ба Шүүлтүүр</h3>
+                <table class="tbl">
+                  <thead><tr><th>Ангилал</th><th>Утга ба Эрэмблэл</th></tr></thead>
+                  <tbody>
+                    <tr><td><span class="badge crimson">EXACT_DUPLICATE</span></td><td>Хүчин төгөлдөр хууль эсвэл дэд актад үгчлэн хуулбарласан давхардал.</td></tr>
+                    <tr><td><span class="badge crimson">NORM_CONTRADICTION</span></td><td>Хориглолт, хугацаа, тоон хязгаар, хариуцлагын зөрүү.</td></tr>
+                    <tr><td><span class="badge gold">MANDATE_OVERLAP</span></td><td>Нэг зохицуулах харилцаанд төрийн байгууллагын бүрэн эрхийг давхардуулсан.</td></tr>
+                    <tr><td><span class="badge gold">TERM_CONFLICT</span></td><td>Тодорхойлсон нэр томьёо, товчлол зөрөх эсвэл хуучирсан нэр томьёо.</td></tr>
+                    <tr><td><span class="badge crimson">HIERARCHY_CONFLICT</span></td><td>Эрэмблэлээр дээгүүр суурь хуулиас дэд акт, салбарын заалт хазайх (3.1.4).</td></tr>
+                    <tr><td><span class="badge crimson">BROKEN_CITATION</span></td><td>Хүчингүй болсон буюу байхгүй зүйл, заалт руу иш татсан.</td></tr>
+                    <tr><td><span class="badge navy">INTERNAL_CONFLICT</span></td><td>Зорилт ба агуулга, зүйлийн гарчиг, эсвэл бүрэн эрх/үүрэг дотроо зөрөх.</td></tr>
+                    <tr><td><span class="badge teal">NO_OVERLAP</span></td><td>Бодит зөрчилгүй, ХТтХ-30 зөв ишлэл эсвэл өөр салбарын бүрэн эрх.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="card warm">
+                <p class="small-p"><strong>Шууд ишлэл хуулах:</strong> Карт бүрийн ногоон хайрцаг дахь <em>«📋 Хуулах»</em> товчоор ХТтХ 30-р зүйлд нийцүүлэн шууд ишлэл болгосон засварыг хуулж авна. Мөн <span class="mono">legalinfo.mn</span> эх линкээр орж шалгана.</p>
+              </div>
+            </div>
+
+            <div class="img-frame">
+              <img src="assets/ui_diff.png" alt="Side-by-Side Diff зэрэгцүүлэн харьцуулах дэлгэц" />
+              <div class="img-caption">Зүүн талд таны төсөл, баруун талд хүчин төгөлдөр хууль үг бүрчлэн ялгарна</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 8: GUIDE STEP 4 (TABS 2-4: 13 GAPS, KG, ZZS) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 4">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">08 · Хэрхэн ашиглах гарын авлага · Үр дүн унших (Таб 2–4)</div>
+              <h2>Хуулийн 13 хийдэл, Чиг үүргийн граф (KG) ба ЗЗС Томьёолол</h2>
+            </div>
+            <div class="tag-pill">ХТтХ · ЗЕХ-40 · ХЗДХС-84</div>
+          </div>
+
+          <div class="grid-3">
+            <div class="card">
+              <span class="badge teal" style="align-self:flex-start; margin-bottom:8px;">Таб 2 · Хуулийн хийдэл</span>
+              <h3>13 төрлийн хийдэл (0₮)</h3>
+              <p class="small-p" style="margin-bottom:8px;"><strong>Суурь 5 ХТтХ хийдэл:</strong></p>
+              <ul class="clean" style="margin-bottom:10px;">
+                <li>Хариуцлага, хэрэгжүүлэх байгууллага, журам батлах эрх хэмжээ.</li>
+                <li>Дагаж мөрдөх хугацаа/шилжилт ба дагалдах хуулийн төсөл.</li>
+              </ul>
+              <p class="small-p" style="margin-bottom:8px;"><strong>Шинэ 8 v2.1 шалгуур:</strong></p>
+              <ul class="clean">
+                <li>Буруу/хүчингүй ишлэл ба хариуцлагагүй хориглолт (<span class="mono">7.3.6</span>).</li>
+                <li>ХШҮ механизм, журамгүй тунхаглал, санхүүжилт дутуу байх.</li>
+                <li>Бүрэн эрх/үүрэг холих, зөрүүтэй товчлол, томилоод чөлөөлөхгүй орхих, дэд актын ЗЕХ-40 үндэслэл дутах.</li>
+              </ul>
+            </div>
+
+            <div class="card">
+              <span class="badge navy" style="align-self:flex-start; margin-bottom:8px;">Таб 3 · Чиг үүргийн граф</span>
+              <h3>Байгууллага ба Олон шатлалт нөлөө</h3>
+              <ul class="clean">
+                <li><strong>MANDATE_COLLISION:</strong> Төрийн захиргааны төв байгууллага, Засгийн газар, Засаг даргын бүрэн эрх бусад хуулийн ямар байгууллагатай огтлолцож буйг илрүүлнэ.</li>
+                <li><strong>CASCADE_IMPACT (2–3 hop):</strong> Төсөлд өөрчилж буй зөвшөөрөл, стандарт нь өөр хэд хэдэн салбарын хуульд дам нөлөө үзүүлэхийг граф замаар харуулна.</li>
+                <li>Хууль тус бүрийн баталгаажсан <span class="mono">legalinfo.mn</span> холбоос болон эх өгүүлбэрийг хавсаргана.</li>
+              </ul>
+            </div>
+
+            <div class="card gold-border">
+              <span class="badge gold" style="align-self:flex-start; margin-bottom:8px;">Таб 4 · Дагалдах хууль &amp; ЗЗС</span>
+              <h3>Зарчмын зөрүүтэй санал</h3>
+              <ul class="clean">
+                <li><strong>DRAFT_ZZS:</strong> УИХ-ын Байнгын хороо, чуулганы хэлэлцүүлэгт шууд өргөн барих <em>«... зүйлийг хасах / өөрчлөн найруулах»</em> бэлэн томьёолол.</li>
+                <li><strong>COMPANION:</strong> Хүчин төгөлдөр өөр хуульд (Зөвшөөрлийн хууль, Зөрчлийн хууль г.м.) нэмэлт, өөрчлөлт оруулах дагалдах санал.</li>
+                <li>Санал бүр эх бичвэрийн харьцуулалт, хууль зүйн үндэслэл болон <em>«📋 Хуулах»</em> товчтой.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 9: GUIDE STEP 5 (TAB 5 METHODOLOGY MATRIX v2.1) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 5">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">09 · Хэрхэн ашиглах гарын авлага · Үр дүн унших (Таб 5)</div>
+              <h2>v2.1 Арга зүйн матриц, 7.3.6 Тулгалт ба Дэд актын бүртгэл</h2>
+            </div>
+            <div class="tag-pill">ХЗДХС-84 / 3.1.3.б · 7.3.6 · ЗЕХ-40</div>
+          </div>
+
+          <div class="grid-42-58">
+            <div class="card teal-border" style="justify-content:space-between;">
+              <div>
+                <h3>Таб 5 доторх 3 үндсэн хүснэгт</h3>
+                <ul class="clean">
+                  <li><strong>1. 5-Хэмжээст Агуулгын Матриц:</strong> Баримтыг Үйл ажиллагаа, Эрх зүйн байдал, Эрх мэдэл, Санхүүжилт, ХШҮ-Хариуцлага гэсэн 5 чиглэлээр шалгаж <em>«Нарийвчлан / Дутагдалтай / Хангалтгүй / Хуульчлаагүй»</em> үнэлгээ ба хувь (%) өгнө.</li>
+                  <li><strong>2. 7.3.6 Хориглолт ↔ Хариуцлага:</strong> Төслийн <span class="mono">хориглоно</span>, <span class="mono">үүрэгтэй</span>, хугацаатай заалт бүр хариуцлагын заалттай <span class="mono">1:1</span> холбогдсон эсэхийг харуулна.</li>
+                  <li><strong>3. Эрх шилжүүлсэн дэд актын бүртгэл:</strong> Дотор нь дурдсан журам, дүрэм, аргачлалыг ямар субъект баталгаажуулах нь тодорхой эсэхийг бүртгэнэ.</li>
+                  <li><strong>Дэд актын ЗЕХ-40 туг:</strong> Дэд акт бол толгой хэсэгт эрх олгосон хуулийн ишлэлтэй эсэхийг ногоон/улаанаар анхааруулна.</li>
+                </ul>
+              </div>
+              <div class="quote-box">
+                Бүх хүснэгт болон ишлэлийн тоолуур <strong>0₮ зардалтай</strong> автоматаар бодогдоно.
+              </div>
+            </div>
+
+            <div class="img-frame">
+              <img src="assets/ui_matrix_v21.png" alt="v2.1 Арга зүйн матриц ба 7.3.6 тулгалт" />
+              <div class="img-caption">Таб 5: 5-хэмжээст матриц, 7.3.6 тулгалт болон ЗЕХ-40 шалгалтын бодит харагдац</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 10: GUIDE STEP 6 (HITL, HISTORY V1 VS V2, MODEL COMPARE) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 6">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">10 · Хэрхэн ашиглах гарын авлага · Хяналт ба Түүх</div>
+              <h2>Шинжээчийн баталгаажуулалт (HITL), Хувилбар ба Модель харьцуулалт</h2>
+            </div>
+            <div class="tag-pill">Human-in-the-Loop · v1 vs v2</div>
+          </div>
+
+          <div class="grid-3">
+            <div class="card">
+              <div class="step-badge">1</div>
+              <h3>HITL Баталгаажуулалт</h3>
+              <p class="body-p" style="margin-bottom:10px;">Хуульч-Шинжээч илэрц бүр дээр 3 төлөв өгч албан ёсны тайланд тусгана:</p>
+              <ul class="clean">
+                <li><strong>✅ Баталгаажуулах (<span class="mono">confirmed</span>):</strong> Бодит давхардал, зөрчил мөн болохыг нотолно.</li>
+                <li><strong>❌ Хуурамч илэрц (<span class="mono">false_positive</span>):</strong> Контекстын хувьд зөрчил биш гэж хасна.</li>
+                <li><strong>📝 Тэмдэглэл (<span class="mono">review_note</span>):</strong> Шинжээчийн санал бичиж хадгална; бүх өөрчлөлт <span class="mono">audit_logs</span>-т бичигдэнэ.</li>
+              </ul>
+            </div>
+
+            <div class="card warm">
+              <div class="step-badge" style="background:var(--teal);">2</div>
+              <h3>Түүх ба Хувилбар (v1 vs v2)</h3>
+              <p class="body-p" style="margin-bottom:10px;"><strong>«🕘 Түүх &amp; Хувилбар»</strong> таб руу орж өмнөх шалгалтуудаа харьцуулна:</p>
+              <ul class="clean">
+                <li>Хуулийн төслийн анхны (v1) ба засварласан (v2) хувилбарыг сонгож <strong>⚖️ Хувилбар харьцуулах</strong> дарна.</li>
+                <li><strong>Шийдэгдсэн (Resolved):</strong> Засвар хийгээд арилсан зөрчлүүд.</li>
+                <li><strong>Хэвээр үлдсэн (Remaining) &amp; Шинэ (New):</strong> Ахиц дэвшлийг нэг дор хянана.</li>
+              </ul>
+            </div>
+
+            <div class="card gold-border">
+              <div class="step-badge" style="background:var(--gold-dark);">3</div>
+              <h3>Олон моделийн харьцуулалт</h3>
+              <p class="body-p" style="margin-bottom:10px;">Чухал хуулийн төсөл дээр ганц загварт найдахгүйгээр олон загварыг зэрэг шалгана:</p>
+              <ul class="clean">
+                <li>Шалгасан аудитаа сонгоод <span class="mono">GPT-6.2 Sol</span>, <span class="mono">Claude Opus 5.5</span>, <span class="mono">Gemini 4 Carbon</span> зэргийг зэрэгцүүлнэ.</li>
+                <li>Загвар бүрийн илэрцийн тоо, <strong>санал нэгдэл (Consensus)</strong>, хурд, токен зардлыг хүснэгтээр гаргана.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 11: GUIDE STEP 7 (EXPORTS, SECURITY, DISCLAIMER) -->
+      <section class="slide" data-title="Гарын авлага · Алхам 7">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">11 · Хэрхэн ашиглах гарын авлага · Экспорт ба Нууцлал</div>
+              <h2>MNS 5140-2021 Албан тайлан, Redline ба Нууцлалын горим</h2>
+            </div>
+            <div class="tag-pill">DOCX · PDF · Redline · On-Prem</div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>Албан ёсны 4 экспортын формат</h3>
+              <p class="small-p" style="margin-bottom:10px;">Шалгалтын дээр байрлах талбарт <em>Байгууллагын нэр</em> болон <em>Бүртгэлийн дугаар</em> оруулаад татаж авна:</p>
+              <ul class="clean">
+                <li><strong>📄 MNS 5140-2021 .docx:</strong> A4 цаас (зүүн 30мм, баруун 15мм, дээр/доор 20мм), Arial кирилл шрифт, I–IV бүлэг болон <strong>V бүлэг (5D Матриц, 7.3.6, Дэд акт)</strong> агуулсан Word тайлан.</li>
+                <li><strong>📕 MNS 5140-2021 .pdf:</strong> Кирилл фонттой, хэвлэх болон албан хэрэгт шууд хавсаргах PDF хувь.</li>
+                <li><strong>🖍️ Redline .docx:</strong> Оруулсан Word файлын зөрчилтэй заалт бүрийн ард өнгөт тэмдэглэгээ, засварын санал суулгасан хяналтын файл.</li>
+                <li><strong>⬇️ JSON татах:</strong> Бүрэн өгөгдлийг бусад систем рүү дамжуулах бүтэцлэгдсэн файл.</li>
+              </ul>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:18px;">
+              <div class="card teal-border">
+                <h3>Zero-Egress буюу Нууцлалын 2 горим</h3>
+                <ul class="clean">
+                  <li><strong>Cloud горим (<span class="mono">OpenRouter</span>):</strong> Нийтийн болон нээлттэй төслүүдэд хамгийн өндөр чадвартай үүлэн загваруудыг ашиглана.</li>
+                  <li><strong>Дотоод сүлжээ (<span class="mono">AI_MODE=onprem</span>):</strong> Нууцын зэрэглэлтэй төслийг интернет рүү гаргалгүй локал <span class="mono">vLLM / Ollama</span> болон дотоод <span class="mono">BAAI/bge-m3</span> дээр ажиллуулна.</li>
+                </ul>
+              </div>
+
+              <div class="card crimson-border">
+                <h3 style="color:var(--crimson);">Заавал мөрдөх хууль зүйн зарчим</h3>
+                <p class="body-p">
+                  Энэхүү AI шинжилгээний дүгнэлт нь урьдчилсан лавлагаа бөгөөд албан ёсны хууль зүйн дүгнэлтийг орлохгүй. Экспорт бүр дээр эх хуулийн үгчлэн бичвэр, баталгаатай <span class="mono">legalinfo.mn</span> холбоос болон анхааруулга хамт хэвлэгдэнэ; хуулийн шинжээч заавал хянаж баталгаажуулна.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SLIDE 12: QUICK START & VERIFIED METRICS -->
+      <section class="slide" data-title="Шууд эхлүүлэх ба Үзүүлэлт">
+        <div class="pad">
+          <div class="slide-head">
+            <div>
+              <div class="eyebrow">12 · Шууд эхлүүлэх чеклист ба Баталгаажуулсан чанар</div>
+              <h2>Өнөөдөр туршиж эхлэх 4 алхам ба Системийн баталгаа</h2>
+            </div>
+            <div class="tag-pill">v2.1.0 · Бэлэн ажиллагаа</div>
+          </div>
+
+          <div class="grid-4">
+            <div class="card">
+              <div class="kpi-num teal">142 / 142</div>
+              <div class="kpi-lbl">Pytest нэгж болон интеграц тест 100% амжилттай</div>
+            </div>
+            <div class="card">
+              <div class="kpi-num gold">66 / 66</div>
+              <div class="kpi-lbl">Алтан өгөгдлийн багц дээр Precision/Recall/F1 = 1.0000</div>
+            </div>
+            <div class="card">
+              <div class="kpi-num">0.00%</div>
+              <div class="kpi-lbl">Зохиомол хуулийн ишлэл (Hallucination Rate)</div>
+            </div>
+            <div class="card">
+              <div class="kpi-num">~59%</div>
+              <div class="kpi-lbl">Reranker шүүлтүүрээр LLM дуудалт хэмнэх хувь</div>
+            </div>
+          </div>
+
+          <div class="grid-2" style="flex:1;">
+            <div class="card warm">
+              <h3>Хэрэглэгчийн шуурхай 4 алхам</h3>
+              <ul class="clean">
+                <li><strong>1. Холбогдох:</strong> Вэб хаягийг нээж 🟢 <span class="mono">postgresql_pgvector · baai/bge-m3</span> төлөв болон 720 хуулийн индексийг нягтална.</li>
+                <li><strong>2. Турших (0₮):</strong> Эхний ээлжид <strong>✨ Демо горим</strong> дарж 5 таб, Diff, 5D матрицын бүтцийг үнэгүй шалгана.</li>
+                <li><strong>3. Төсөл шалгах:</strong> Өөрийн <span class="mono">.docx / .pdf</span> төслийг оруулж, <em>Баримтын төрөл</em> сонгоод SSE горимоор аудит хийнэ.</li>
+                <li><strong>4. Баталгаажуулах ба Экспорт:</strong> Илэрцээ HITL-ээр хянаад <span class="mono">MNS 5140-2021 DOCX/PDF</span> болон <span class="mono">Redline DOCX</span> татна.</li>
+              </ul>
+            </div>
+
+            <div class="card" style="justify-content:space-between;">
+              <div>
+                <h3>Системийн холбоосууд ба Админ удирдлага</h3>
+                <ul class="clean">
+                  <li><strong>Админ таб (<span class="mono">admin</span>):</strong> Шинэ хуулийг <span class="mono">legalinfo.mn</span> URL-аас шууд нэмэх, салбараар шүүх, хэрэглэгч болон аудитын лог хянах.</li>
+                  <li><strong>Эх код:</strong> <span class="mono" style="font-size:13.5px;">github.com/batbayared/mn-legal-overlap-detector</span></li>
+                  <li><strong>Аргачлалын баримт:</strong> <span class="mono" style="font-size:13.5px;">docs/METHODOLOGY_MN.md</span> болон <span class="mono" style="font-size:13.5px;">docs/USER_GUIDE_MN.md</span></li>
+                </ul>
+              </div>
+              <div class="quote-box">
+                <strong>Санамж:</strong> Зардалгүй шалгах бол тохиргооноос <em>«OpenRouter AI шинжээч ашиглах»</em> чагтыг унтраахад хангалттай; 5D матриц, 7.3.6 болон 13 хийдэл бүгд 0₮ ажиллана.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Deck Navigation -->
+      <div class="deck-bar">
+        <div class="deck-brand">
+          <span>MN-LEGAL-OVERLAP v2.1.0</span>
+          <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:8.33%;"></div></div>
+          <span id="slide-name" style="color:var(--navy); font-weight:600;">Нүүр</span>
+        </div>
+        <div class="nav-btns">
+          <button type="button" class="nav-btn" id="prev-btn">← Өмнөх</button>
+          <span class="slide-counter" id="slide-counter">01 / 12</span>
+          <button type="button" class="nav-btn" id="next-btn">Дараах →</button>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const stage = document.getElementById('stage');
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const counter = document.getElementById('slide-counter');
+      const slideName = document.getElementById('slide-name');
+      const progressFill = document.getElementById('progress-fill');
+      const prevBtn = document.getElementById('prev-btn');
+      const nextBtn = document.getElementById('next-btn');
+      let current = 0;
+
+      function rescale() {
+        const w = window.innerWidth || 1920;
+        const h = window.innerHeight || 1080;
+        const s = Math.min(w / 1920, h / 1080);
+        const ox = Math.max(0, (w - 1920 * s) / 2);
+        const oy = Math.max(0, (h - 1080 * s) / 2);
+        stage.style.transform = `translate(${ox}px, ${oy}px) scale(${s})`;
+      }
+
+      function showSlide(idx) {
+        const target = Math.max(0, Math.min(slides.length - 1, idx));
+        slides.forEach((s, i) => {
+          s.classList.remove('active', 'visible');
+          if (i === target) s.classList.add('active');
+        });
+        requestAnimationFrame(() => {
+          slides[target].classList.add('visible');
+        });
+        current = target;
+        const num = String(current + 1).padStart(2, '0');
+        const tot = String(slides.length).padStart(2, '0');
+        counter.textContent = `${num} / ${tot}`;
+        slideName.textContent = slides[current].getAttribute('data-title') || '';
+        progressFill.style.width = `${((current + 1) / slides.length) * 100}%`;
+      }
+
+      window.showSlide = showSlide;
+
+      prevBtn.addEventListener('click', () => showSlide(current - 1));
+      nextBtn.addEventListener('click', () => showSlide(current + 1));
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+          e.preventDefault();
+          showSlide(current + 1);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          showSlide(current - 1);
+        } else if (e.key === 'Home') {
+          showSlide(0);
+        } else if (e.key === 'End') {
+          showSlide(slides.length - 1);
+        }
+      });
+
+      window.addEventListener('resize', rescale);
+      rescale();
+      showSlide(0);
+    })();
+  </script>
+</body>
+</html>
