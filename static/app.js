@@ -618,10 +618,25 @@
       if (ocrPages <= 0) return null;
       const seconds = Number(info.estimated_seconds) || 0;
       const eta = seconds < 60 ? "1 минут хүрэхгүй" : `ойролцоогоор ${Math.ceil(seconds / 60)} мин`;
-      return `Сканнердсан файл (${ocrPages} хуудас), OCR хийж байна… ${eta}`;
+      return { message: `Сканнердсан файл (${ocrPages} хуудас), OCR хийж байна… ${eta}`, seconds };
     } catch {
       return null;
     }
+  }
+
+  function startOcrProgress(notice) {
+    // Simulated progress while the server OCRs: linear 5→85% over the estimate,
+    // then creeps toward 95% so the bar never stalls or claims completion.
+    const estimateMs = Math.max(notice.seconds, 5) * 1000;
+    const startedAt = Date.now();
+    const tick = () => {
+      const ratio = (Date.now() - startedAt) / estimateMs;
+      const pct = ratio < 1 ? 5 + 80 * ratio : 85 + 10 * (1 - Math.exp(-(ratio - 1)));
+      updateSseProgress(0, 100, notice.message, Math.round(pct));
+    };
+    tick();
+    const timer = setInterval(tick, 500);
+    return () => clearInterval(timer);
   }
 
   runAuditBtn.addEventListener("click", async () => {
@@ -641,6 +656,7 @@
     setAuditBusy(true, "Шалгаж байна...");
     sseProgressWrap.style.display = "none";
 
+    let stopOcrProgress = null;
     try {
       let data = null;
       const ocrNotice = inputMode === "file" ? await getPdfOcrNotice(selectedFile) : null;
@@ -663,11 +679,16 @@
         if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
         if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
 
-        updateSseProgress(0, 100, ocrNotice || "Аудитын даалгавар бүртгэж байна...", 5);
+        if (ocrNotice) {
+          stopOcrProgress = startOcrProgress(ocrNotice);
+        } else {
+          updateSseProgress(0, 100, "Аудитын даалгавар бүртгэж байна...", 5);
+        }
         const jobResp = await apiFetch("/api/v1/jobs/audit", {
           method: "POST",
           body: form
         });
+        if (stopOcrProgress) stopOcrProgress();
         if (!jobResp.ok) {
           throw new Error(await extractErrorMessage(jobResp, "Аудитын даалгавар үүсгэхэд алдаа гарлаа"));
         }
@@ -694,10 +715,13 @@
 
         if (ocrNotice) {
           setAuditBusy(true, "OCR хийж байна...");
-          updateSseProgress(0, 100, ocrNotice, 5);
+          stopOcrProgress = startOcrProgress(ocrNotice);
         }
         const resp = await apiFetch(endpoint, { method: "POST", body: form });
-        if (ocrNotice) sseProgressWrap.style.display = "none";
+        if (stopOcrProgress) {
+          stopOcrProgress();
+          sseProgressWrap.style.display = "none";
+        }
         if (!resp.ok) {
           throw new Error(await extractErrorMessage(resp, "Шалгалтын алдаа"));
         }
@@ -732,6 +756,7 @@
     } catch (err) {
       showToast(`Алдаа: ${err.message}`);
     } finally {
+      if (stopOcrProgress) stopOcrProgress();
       setAuditBusy(false);
     }
   });
