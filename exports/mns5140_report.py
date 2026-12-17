@@ -24,6 +24,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, resolve_verified_legalinfo_url
+from ai.kg_analyzer import kg_insights_enabled
 
 # Usable content width for A4 (210mm) with MNS 5140-2021 margins (left 30mm, right 15mm)
 CONTENT_WIDTH_MM = 165.0
@@ -79,7 +80,9 @@ def _extract_report_context(
 ) -> dict[str, Any]:
     findings = list(audit_report.get("findings") or [])
     gaps = list(audit_report.get("gaps") or [])
-    kg_insights = list(audit_report.get("kg_insights") or [])
+    report_features = audit_report.get("features") or {}
+    kg_enabled = kg_insights_enabled() and report_features.get("kg_insights", True) is not False
+    kg_insights = list(audit_report.get("kg_insights") or []) if kg_enabled else []
     zzs_proposals = list(audit_report.get("zzs_proposals") or [])
     summary = dict(audit_report.get("summary") or {})
     document_type = str(audit_report.get("document_type") or "law_draft").strip()
@@ -119,9 +122,12 @@ def _extract_report_context(
             ),
         ),
         ("Хууль зүйн хийдэл (Legal Gaps)", str(summary.get("gaps_detected", len(gaps)))),
-        ("Мэдлэгийн граф (KG) дүн шинжилгээ", str(summary.get("kg_insights_count", len(kg_insights)))),
         ("ЗЗС болон дагалдах хуулийн санал", str(summary.get("zzs_proposals_count", len(zzs_proposals)))),
     ]
+    if kg_enabled:
+        kpi_rows.insert(
+            -1, ("Мэдлэгийн граф (KG) дүн шинжилгээ", str(summary.get("kg_insights_count", len(kg_insights))))
+        )
     if methodology_analysis:
         doc_type_mn = "Захиргааны хэм хэмжээний дэд акт" if document_type == "subordinate_act" else "Хуулийн төсөл (УИХ)"
         kpi_rows.append(("Баримт бичгийн төрөл / 5-хэмжээст оноо", f"{doc_type_mn} / {methodology_analysis.get('matrix_score_pct', 0)}%"))
@@ -137,6 +143,10 @@ def _extract_report_context(
         "findings": findings,
         "gaps": gaps,
         "kg_insights": kg_insights,
+        "kg_enabled": kg_enabled,
+        # Section numerals shift when the KG section (III) is omitted.
+        "sec_zzs": "IV" if kg_enabled else "III",
+        "sec_method": "V" if kg_enabled else "IV",
         "zzs_proposals": zzs_proposals,
         "document_type": document_type,
         "methodology_analysis": methodology_analysis,
@@ -404,46 +414,47 @@ def generate_mns5140_docx(
             _add_mn_paragraph(doc, f"Эх сурвалж: {g_url}", size_pt=11)
             _add_mn_paragraph(doc, f"Зөвлөмж: {g.get('recommendation', '-')}", size_pt=11)
 
-    # III. KG Insights
-    _add_mn_paragraph(
-        doc,
-        "III. МЭДЛЭГИЙН ГРАФЫН (KG) БҮРЭН ЭРХИЙН ОГТЛОЛЦОЛ БА НӨЛӨӨЛӨЛ",
-        size_pt=12,
-        bold=True,
-        space_before=12,
-        space_after=4,
-    )
-    if not ctx["kg_insights"]:
-        _add_mn_paragraph(doc, "Мэдлэгийн графын нэмэлт огтлолцол илрээгүй болно.", size_pt=12)
-    else:
-        for idx, kg in enumerate(ctx["kg_insights"], start=1):
-            urls = list(kg.get("source_urls") or [])
-            primary_url = _resolve_finding_url(kg)
-            if primary_url not in urls:
-                urls.insert(0, primary_url)
-            _add_mn_paragraph(
-                doc,
-                f"{idx}. [{kg.get('severity', 'MEDIUM')}] {kg.get('insight_type', 'KG')} — "
-                f"{kg.get('agency_name', '')} ({kg.get('domain_label', '')})",
-                size_pt=12,
-                bold=True,
-                space_before=4,
-                space_after=2,
-            )
-            _add_mn_paragraph(
-                doc,
-                f"Оролцогч хуулиуд: {', '.join(kg.get('involved_laws') or []) or '-'}",
-                size_pt=11,
-            )
-            _add_mn_paragraph(doc, f"Замын дүн шинжилгээ: {kg.get('path_description', '-')}", size_pt=11)
-            _add_mn_paragraph(doc, f"Эх бичвэр (Verbatim): {kg.get('verbatim_source_text', '-')}", size_pt=11)
-            _add_mn_paragraph(doc, f"Эх сурвалж: {', '.join(urls)}", size_pt=11)
-            _add_mn_paragraph(doc, f"Зөвлөмж: {kg.get('recommendation', '-')}", size_pt=11)
+    # III. KG Insights (feature-flagged)
+    if ctx["kg_enabled"]:
+        _add_mn_paragraph(
+            doc,
+            "III. МЭДЛЭГИЙН ГРАФЫН (KG) БҮРЭН ЭРХИЙН ОГТЛОЛЦОЛ БА НӨЛӨӨЛӨЛ",
+            size_pt=12,
+            bold=True,
+            space_before=12,
+            space_after=4,
+        )
+        if not ctx["kg_insights"]:
+            _add_mn_paragraph(doc, "Мэдлэгийн графын нэмэлт огтлолцол илрээгүй болно.", size_pt=12)
+        else:
+            for idx, kg in enumerate(ctx["kg_insights"], start=1):
+                urls = list(kg.get("source_urls") or [])
+                primary_url = _resolve_finding_url(kg)
+                if primary_url not in urls:
+                    urls.insert(0, primary_url)
+                _add_mn_paragraph(
+                    doc,
+                    f"{idx}. [{kg.get('severity', 'MEDIUM')}] {kg.get('insight_type', 'KG')} — "
+                    f"{kg.get('agency_name', '')} ({kg.get('domain_label', '')})",
+                    size_pt=12,
+                    bold=True,
+                    space_before=4,
+                    space_after=2,
+                )
+                _add_mn_paragraph(
+                    doc,
+                    f"Оролцогч хуулиуд: {', '.join(kg.get('involved_laws') or []) or '-'}",
+                    size_pt=11,
+                )
+                _add_mn_paragraph(doc, f"Замын дүн шинжилгээ: {kg.get('path_description', '-')}", size_pt=11)
+                _add_mn_paragraph(doc, f"Эх бичвэр (Verbatim): {kg.get('verbatim_source_text', '-')}", size_pt=11)
+                _add_mn_paragraph(doc, f"Эх сурвалж: {', '.join(urls)}", size_pt=11)
+                _add_mn_paragraph(doc, f"Зөвлөмж: {kg.get('recommendation', '-')}", size_pt=11)
 
     # IV. ZZS / Companion Law Proposals
     _add_mn_paragraph(
         doc,
-        "IV. ЗАРЧМЫН ЗӨРҮҮТЭЙ САНАЛ (ЗЗС) БОЛОН ДАГАЛДАХ ХУУЛИЙН САНАЛ",
+        f"{ctx['sec_zzs']}. ЗАРЧМЫН ЗӨРҮҮТЭЙ САНАЛ (ЗЗС) БОЛОН ДАГАЛДАХ ХУУЛИЙН САНАЛ",
         size_pt=12,
         bold=True,
         space_before=12,
@@ -482,7 +493,7 @@ def generate_mns5140_docx(
     if matrix_5d or matrix_736 or delegated_acts:
         _add_mn_paragraph(
             doc,
-            "V. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ",
+            f"{ctx['sec_method']}. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ",
             size_pt=12,
             bold=True,
             space_before=12,
@@ -822,31 +833,32 @@ def generate_mns5140_pdf(
             story.append(Paragraph(f"<b>Эх сурвалж:</b> {_esc(g_url)}", style_small))
             story.append(Paragraph(f"<b>Зөвлөмж:</b> {_esc(g.get('recommendation', '-'))}", style_small))
 
-    # III. KG Insights
-    story.append(Paragraph("III. МЭДЛЭГИЙН ГРАФЫН (KG) БҮРЭН ЭРХИЙН ОГТЛОЛЦОЛ БА НӨЛӨӨЛӨЛ", style_h2))
-    if not ctx["kg_insights"]:
-        story.append(Paragraph("Мэдлэгийн графын нэмэлт огтлолцол илрээгүй болно.", style_body))
-    else:
-        for idx, kg in enumerate(ctx["kg_insights"], start=1):
-            urls = list(kg.get("source_urls") or [])
-            primary_url = _resolve_finding_url(kg)
-            if primary_url not in urls:
-                urls.insert(0, primary_url)
-            story.append(
-                Paragraph(
-                    f"<b>{idx}. [{_esc(kg.get('severity', 'MEDIUM'))}] {_esc(kg.get('insight_type', 'KG'))} — "
-                    f"{_esc(kg.get('agency_name', ''))} ({_esc(kg.get('domain_label', ''))})</b>",
-                    style_body,
+    # III. KG Insights (feature-flagged)
+    if ctx["kg_enabled"]:
+        story.append(Paragraph("III. МЭДЛЭГИЙН ГРАФЫН (KG) БҮРЭН ЭРХИЙН ОГТЛОЛЦОЛ БА НӨЛӨӨЛӨЛ", style_h2))
+        if not ctx["kg_insights"]:
+            story.append(Paragraph("Мэдлэгийн графын нэмэлт огтлолцол илрээгүй болно.", style_body))
+        else:
+            for idx, kg in enumerate(ctx["kg_insights"], start=1):
+                urls = list(kg.get("source_urls") or [])
+                primary_url = _resolve_finding_url(kg)
+                if primary_url not in urls:
+                    urls.insert(0, primary_url)
+                story.append(
+                    Paragraph(
+                        f"<b>{idx}. [{_esc(kg.get('severity', 'MEDIUM'))}] {_esc(kg.get('insight_type', 'KG'))} — "
+                        f"{_esc(kg.get('agency_name', ''))} ({_esc(kg.get('domain_label', ''))})</b>",
+                        style_body,
+                    )
                 )
-            )
-            story.append(Paragraph(f"<b>Оролцогч хуулиуд:</b> {_esc(', '.join(kg.get('involved_laws') or []) or '-')}", style_small))
-            story.append(Paragraph(f"<b>Замын дүн шинжилгээ:</b> {_esc(kg.get('path_description', '-'))}", style_small))
-            story.append(Paragraph(f"<b>Эх бичвэр (Verbatim):</b> {_esc(kg.get('verbatim_source_text', '-'))}", style_small))
-            story.append(Paragraph(f"<b>Эх сурвалж:</b> {_esc(', '.join(urls))}", style_small))
-            story.append(Paragraph(f"<b>Зөвлөмж:</b> {_esc(kg.get('recommendation', '-'))}", style_small))
+                story.append(Paragraph(f"<b>Оролцогч хуулиуд:</b> {_esc(', '.join(kg.get('involved_laws') or []) or '-')}", style_small))
+                story.append(Paragraph(f"<b>Замын дүн шинжилгээ:</b> {_esc(kg.get('path_description', '-'))}", style_small))
+                story.append(Paragraph(f"<b>Эх бичвэр (Verbatim):</b> {_esc(kg.get('verbatim_source_text', '-'))}", style_small))
+                story.append(Paragraph(f"<b>Эх сурвалж:</b> {_esc(', '.join(urls))}", style_small))
+                story.append(Paragraph(f"<b>Зөвлөмж:</b> {_esc(kg.get('recommendation', '-'))}", style_small))
 
     # IV. ZZS / Companion Law Proposals
-    story.append(Paragraph("IV. ЗАРЧМЫН ЗӨРҮҮТЭЙ САНАЛ (ЗЗС) БОЛОН ДАГАЛДАХ ХУУЛИЙН САНАЛ", style_h2))
+    story.append(Paragraph(f"{ctx['sec_zzs']}. ЗАРЧМЫН ЗӨРҮҮТЭЙ САНАЛ (ЗЗС) БОЛОН ДАГАЛДАХ ХУУЛИЙН САНАЛ", style_h2))
     if not ctx["zzs_proposals"]:
         story.append(Paragraph("Зарчмын зөрүүтэй санал боловсруулах шаардлага үүсээгүй болно.", style_body))
     else:
@@ -873,7 +885,7 @@ def generate_mns5140_pdf(
     delegated_acts = list(method.get("delegated_acts") or [])
     sub_check = dict(method.get("subordinate_act_check") or {})
     if matrix_5d or matrix_736 or delegated_acts:
-        story.append(Paragraph("V. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ", style_h2))
+        story.append(Paragraph(f"{ctx['sec_method']}. АРГА ЗҮЙН 5-ХЭМЖЭЭСТ МАТРИЦ, 7.3.6 ТУЛГАЛТ БА ДЭД АКТЫН БҮРТГЭЛ", style_h2))
         story.append(
             Paragraph(
                 f"<b>Аргачлал:</b> {_esc(method.get('methodology_version', 'v2.1'))} | "

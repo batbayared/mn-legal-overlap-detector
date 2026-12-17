@@ -65,6 +65,7 @@ services:
       AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
       DEV_SEED_USERS: ${DEV_SEED_USERS:-false}
       CELERY_ENABLED: ${CELERY_ENABLED:-true}
+      KG_INSIGHTS_ENABLED: ${KG_INSIGHTS_ENABLED:-false}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
       LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}
@@ -107,6 +108,7 @@ services:
       AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
       DEV_SEED_USERS: ${DEV_SEED_USERS:-false}
       CELERY_ENABLED: ${CELERY_ENABLED:-true}
+      KG_INSIGHTS_ENABLED: ${KG_INSIGHTS_ENABLED:-false}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-baai/bge-m3}
       LLM_MODEL: ${LLM_MODEL:-qwen/qwen-2.5-72b-instruct}

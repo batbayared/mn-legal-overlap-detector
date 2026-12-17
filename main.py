@@ -35,7 +35,7 @@ from ai.gap_detector import (
     LegalGapDetector,
     resolve_verified_legalinfo_url,
 )
-from ai.kg_analyzer import KnowledgeGraphAnalyzer
+from ai.kg_analyzer import KnowledgeGraphAnalyzer, kg_insights_enabled
 from ai.methodology_analyzer import detect_document_type
 from ai.reranker import CandidateReranker
 from ai.runtime_provider import AIRuntimeConfig, resolve_ai_runtime
@@ -770,9 +770,12 @@ async def _run_audit_pipeline(
                 pass
         return [a for a in state.store.list_acts() if not a.get("is_draft")]
 
-    active_graph = await asyncio.to_thread(_load_kg_acts)
-    kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, deduped)
-    kg_dicts = [asdict(k) for k in kg_insights]
+    kg_enabled = kg_insights_enabled()
+    kg_dicts: list[dict[str, Any]] = []
+    if kg_enabled:
+        active_graph = await asyncio.to_thread(_load_kg_acts)
+        kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, deduped)
+        kg_dicts = [asdict(k) for k in kg_insights]
 
     if use_llm:
         zzs_bundle, zzs_warnings = await state.zzs_generator.generate_with_llm(
@@ -838,6 +841,7 @@ async def _run_audit_pipeline(
         "findings": deduped,
         "gaps": gaps_dicts,
         "kg_insights": kg_dicts,
+        "features": {"kg_insights": kg_enabled},
         "zzs_proposals": zzs_dicts,
         "methodology_analysis": methodology_analysis,
         "user_id": user.id if user else None,
@@ -878,6 +882,7 @@ async def health() -> dict[str, Any] | JSONResponse:
             content={
                 "status": "degraded",
                 "version": "2.1.0",
+                "features": _public_features(),
                 "backend": state.store.backend_name,
                 "ai_mode": state.runtime_config.ai_mode,
                 "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
@@ -888,6 +893,7 @@ async def health() -> dict[str, Any] | JSONResponse:
     return {
         "status": "ok",
         "version": "2.1.0",
+        "features": _public_features(),
         "backend": state.store.backend_name,
         "ai_mode": state.runtime_config.ai_mode,
         "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
@@ -898,6 +904,16 @@ async def health() -> dict[str, Any] | JSONResponse:
         "available_ram_gb": state.embedder.available_ram_gb(),
         **db_stats,
     }
+
+
+def _public_features() -> dict[str, bool]:
+    return {"kg_insights": kg_insights_enabled()}
+
+
+@app.get("/api/v1/features")
+async def public_features() -> dict[str, Any]:
+    """Public feature flags the UI reads at startup (no auth, no secrets)."""
+    return {"features": _public_features()}
 
 
 @app.get("/api/v1/models")
@@ -1867,7 +1883,8 @@ async def compare_audit_models(
                 pass
         return [a for a in state.store.list_acts() if not a.get("is_draft")]
 
-    active_graph = await asyncio.to_thread(_load_kg_acts)
+    kg_enabled = kg_insights_enabled()
+    active_graph: list[dict[str, Any]] = await asyncio.to_thread(_load_kg_acts) if kg_enabled else []
 
     async def _eval_single_model(model_id: str) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -1886,8 +1903,10 @@ async def compare_audit_models(
             if w not in warns:
                 warns.append(w)
 
-        kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, active_findings)
-        kg_dicts = [asdict(k) for k in kg_insights]
+        kg_dicts: list[dict[str, Any]] = []
+        if kg_enabled:
+            kg_insights = await asyncio.to_thread(state.kg_analyzer.analyze, parsed, active_graph, active_findings)
+            kg_dicts = [asdict(k) for k in kg_insights]
         zzs_bundle, zzs_w = await state.zzs_generator.generate_with_llm(
             parsed.title,
             active_findings,
@@ -2045,6 +2064,7 @@ async def get_admin_metrics(
 @app.get("/api/v1/demo")
 async def demo_audit() -> dict[str, Any]:
     """Built-in demo payload showcasing v2.1 legislative overlap, gaps, and 5D matrix."""
+    kg_enabled = kg_insights_enabled()
     findings = [
         {
             "id": "demo-finding-1",
@@ -2401,7 +2421,7 @@ async def demo_audit() -> dict[str, Any]:
             "broken_citation": 0,
             "internal_conflict": 0,
             "gaps_detected": len(demo_gaps),
-            "kg_insights_count": len(demo_kg_insights),
+            "kg_insights_count": len(demo_kg_insights) if kg_enabled else 0,
             "zzs_proposals_count": 0,
             "methodology_matrix_score": demo_methodology["matrix_score_pct"],
             "unsanctioned_prohibitions": 1,
@@ -2409,7 +2429,8 @@ async def demo_audit() -> dict[str, Any]:
         },
         "findings": findings,
         "gaps": demo_gaps,
-        "kg_insights": demo_kg_insights,
+        "kg_insights": demo_kg_insights if kg_enabled else [],
+        "features": {"kg_insights": kg_enabled},
         "zzs_proposals": [],
         "methodology_analysis": demo_methodology,
     }

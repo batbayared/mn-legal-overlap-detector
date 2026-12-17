@@ -433,7 +433,8 @@ def test_audit_logger_store_and_ring_buffer():
 # ---------------------------------------------------------------------------
 
 
-def test_mns5140_docx_compliance_and_content():
+def test_mns5140_docx_compliance_and_content(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("KG_INSIGHTS_ENABLED", "true")
     report = _sample_audit_report()
     docx_bytes = generate_mns5140_docx(report)
     assert docx_bytes[:4] == b"PK\x03\x04"

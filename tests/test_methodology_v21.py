@@ -348,6 +348,7 @@ def test_coerce_uuid_handles_dev_local_and_valid_uuid():
 
 def test_health_v21_and_demo_payload_zero_cost(monkeypatch):
     monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("KG_INSIGHTS_ENABLED", "true")
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("AUTH_REQUIRED", "false")
     monkeypatch.setenv("OPENROUTER_API_KEY", "")

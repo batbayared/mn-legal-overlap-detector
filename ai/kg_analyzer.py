@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from collections import defaultdict, deque
@@ -23,6 +24,18 @@ from mn_legal_overlap_mvp import (
     lexical_jaccard,
     normalize_term,
 )
+
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def kg_insights_enabled() -> bool:
+    """Feature flag for the "Чиг үүргийн граф" (KG insights) step.
+
+    Disabled by default; set KG_INSIGHTS_ENABLED=1/true/yes/on to re-enable.
+    Read on every call so tests and runtime env changes take effect immediately.
+    """
+    return os.getenv("KG_INSIGHTS_ENABLED", "false").strip().lower() in _TRUTHY
+
 
 # Canonical Mongolian State Organ Registry mapping canonical names to recognition aliases/prefixes.
 # Specific sectoral ministries and independent regulators are ordered before generic organs so

@@ -409,6 +409,30 @@
     });
   });
 
+  // ------------------------------------------------------------------
+  // Feature flag: "Чиг үүргийн граф" (KG insights). Server env KG_INSIGHTS_ENABLED,
+  // exposed via /health -> features.kg_insights. Hidden unless explicitly enabled.
+  // ------------------------------------------------------------------
+  let kgFeatureEnabled = false;
+
+  function kgVisible() {
+    if (!kgFeatureEnabled) return false;
+    const f = currentReport && currentReport.features;
+    return !(f && f.kg_insights === false);
+  }
+
+  function applyKgVisibility() {
+    const show = kgVisible();
+    const btn = document.querySelector('.subtab-btn[data-subtab="kg"]');
+    const panel = document.getElementById("subtab-kg");
+    if (btn) btn.style.display = show ? "" : "none";
+    if (panel) panel.style.display = show ? "" : "none";
+    if (!show && btn && btn.classList.contains("active")) {
+      const fallback = [...document.querySelectorAll(".subtab-btn")].find((b) => b.style.display !== "none");
+      if (fallback) fallback.click();
+    }
+  }
+
   document.querySelectorAll(".subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.subtab;
@@ -844,9 +868,15 @@
       }
     }
 
+    applyKgVisibility();
     renderFindings();
     renderGaps();
-    renderKgInsights();
+    if (kgVisible()) {
+      renderKgInsights();
+    } else {
+      kgRenderedBucket = null;
+      document.getElementById("kg-container").innerHTML = "";
+    }
     renderZzsProposals();
     renderMethodology();
   }
@@ -1816,6 +1846,7 @@
 
   let kgResizeTimer = null;
   window.addEventListener("resize", () => {
+    if (!kgVisible()) return;
     clearTimeout(kgResizeTimer);
     kgResizeTimer = setTimeout(kgRerenderIfBucketChanged, 200);
   });
@@ -2768,6 +2799,8 @@
       const hRes = await apiFetch("/health");
       if (!hRes.ok) throw new Error("Health check failed");
       const h = await hRes.json();
+      kgFeatureEnabled = Boolean(h.features && h.features.kg_insights);
+      applyKgVisibility();
       document.getElementById("status-pill").innerHTML =
         `<span class="dot"></span> ${escapeHtml(h.backend || "ok")} • ${escapeHtml(h.embedding_model || "")}`;
       document.getElementById("corpus-pill").textContent =

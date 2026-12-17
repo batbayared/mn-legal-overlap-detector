@@ -21,7 +21,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url  # noqa: E402
-from ai.kg_analyzer import KnowledgeGraphAnalyzer  # noqa: E402
+from ai.kg_analyzer import KnowledgeGraphAnalyzer, kg_insights_enabled  # noqa: E402
 from ai.methodology_analyzer import detect_document_type  # noqa: E402
 from ai.reranker import CandidateReranker  # noqa: E402
 from ai.zzs_generator import ZZSCompanionGenerator  # noqa: E402
@@ -669,7 +669,10 @@ class AuditJobManager:
                 findings=deduped,
             )
         )
-        if kg_dicts is not None:
+        kg_enabled = kg_insights_enabled()
+        if not kg_enabled:
+            kg_out = []
+        elif kg_dicts is not None:
             kg_out = kg_dicts
         else:
             active_graph = self._load_active_kg_graph()
@@ -727,6 +730,7 @@ class AuditJobManager:
             "findings": deduped,
             "gaps": gaps_out,
             "kg_insights": kg_out,
+            "features": {"kg_insights": kg_enabled},
             "zzs_proposals": zzs_out,
             "methodology_analysis": method_out,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -870,11 +874,13 @@ class AuditJobManager:
                             include_methodology=True,
                         )
                         llm_warns.extend(g_warns)
-                        graph = await asyncio.to_thread(self._load_active_kg_graph)
-                        kg_res = [
-                            asdict(k)
-                            for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, graph, findings_res)
-                        ]
+                        kg_res: list[dict[str, Any]] = []
+                        if kg_insights_enabled():
+                            graph = await asyncio.to_thread(self._load_active_kg_graph)
+                            kg_res = [
+                                asdict(k)
+                                for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, graph, findings_res)
+                            ]
                         zzs_bundle, z_warns = await self.zzs_generator.generate_with_llm(
                             parsed.title,
                             [f for f in findings_res if f.get("overlap_type") != "NO_OVERLAP"],
@@ -906,8 +912,10 @@ class AuditJobManager:
                         store=self.legal_store,
                     )
                 ]
-                active_graph = self._load_active_kg_graph()
-                kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
+                kg_out = []
+                if kg_insights_enabled():
+                    active_graph = self._load_active_kg_graph()
+                    kg_out = [asdict(k) for k in self.kg_analyzer.analyze(parsed, active_graph, raw_findings)]
                 zzs_out = [
                     asdict(z)
                     for z in self.zzs_generator.generate(
@@ -1091,8 +1099,13 @@ class AuditJobManager:
                     )
                 ]
 
-            active_graph = await asyncio.to_thread(self._load_active_kg_graph)
-            kg_out = [asdict(k) for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, active_graph, raw_findings)]
+            kg_out: list[dict[str, Any]] = []
+            if kg_insights_enabled():
+                active_graph = await asyncio.to_thread(self._load_active_kg_graph)
+                kg_out = [
+                    asdict(k)
+                    for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, active_graph, raw_findings)
+                ]
             if use_llm:
                 zzs_bundle, zzs_warns = await self.zzs_generator.generate_with_llm(
                     parsed.title,
