@@ -668,7 +668,15 @@ class LegalGapDetector:
         limited = base_findings[: max(1, max_items)] if max_items > 0 else base_findings
         result_dicts = [f.to_dict() for f in limited]
 
-        client = (getattr(auditor, "client", None) or getattr(auditor, "_client", None)) if auditor is not None else None
+        client = (
+            (
+                auditor.get_client()
+                if hasattr(auditor, "get_client")
+                else (getattr(auditor, "client", None) or getattr(auditor, "_client", None))
+            )
+            if auditor is not None
+            else None
+        )
         if client is None:
             if auditor is not None:
                 msg = (
@@ -775,81 +783,89 @@ class LegalGapDetector:
             "AUTHORITY_TYPE_MISCLASSIFICATION, AMBIGUOUS_DRAFTING, MISSING_DELEGATION_BASIS (ЗЕХ 40.2.3) зэрэг "
             "v2.1 арга зүйн илэрцүүдийг эх бичвэрт бодитоор тусгагдсан бол хэвээр баталгаажуулж, эсрэг заалт нь "
             "өөр зүйлд тодорхой байвал тайлбартайгаар хас.\n"
+            '- "description" болон "recommendation" талбарыг товч (тус бүр хамгийн ихдээ 2 өгүүлбэр) бичнэ үү.\n'
             "- Зөвхөн JSON объект буцаана уу: "
             '{"gaps": [{"gap_type": "...", "title": "...", "is_valid": true, "severity": "HIGH|MEDIUM|LOW", '
             '"description": "...", "recommendation": "..."}]}'
         )
-        user_prompt = (
-            f"Хуулийн төслийн нэр: {parsed.title}\n"
-            f"Нэмэлт, өөрчлөлтийн төсөл эсэх: {'Тийм' if is_amendment_bill(parsed, full_text) else 'Үгүй'}\n\n"
-            f"Төслийн эх заалтууд:\n{provisions_text or parsed.title}\n\n"
-            f"Шалгах цоорхойн жагсаалт:\n{json.dumps(result_dicts, ensure_ascii=False)}"
-        )
+        amendment_label = "Тийм" if is_amendment_bill(parsed, full_text) else "Үгүй"
+        from llm_overlap_auditor import call_json_chat_completion, parse_json_object_list
 
-        last_exc: Optional[Exception] = None
-        last_model = selected_model
-        for try_model in candidate_models:
-            last_model = try_model
-            try:
-                from llm_overlap_auditor import call_json_chat_completion
+        refined: list[dict[str, str]] = []
+        batch_size = 6
+        for start in range(0, len(result_dicts), batch_size):
+            batch_dicts = result_dicts[start : start + batch_size]
+            user_prompt = (
+                f"Хуулийн төслийн нэр: {parsed.title}\n"
+                f"Нэмэлт, өөрчлөлтийн төсөл эсэх: {amendment_label}\n\n"
+                f"Төслийн эх заалтууд:\n{provisions_text or parsed.title}\n\n"
+                f"Шалгах цоорхойн жагсаалт:\n{json.dumps(batch_dicts, ensure_ascii=False)}"
+            )
 
-                resp = await call_json_chat_completion(
-                    client,
-                    model_name=try_model,
-                    temperature=0.1,
-                    max_tokens=3000,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    timeout=90.0,
-                )
-                if hasattr(auditor, "record_usage"):
-                    auditor.record_usage(resp, tier=usage_tier)
-                raw_content = resp.choices[0].message.content or "{}"
-                cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content.strip(), flags=re.IGNORECASE)
-                payload = json.loads(cleaned_json)
-                llm_gaps = payload.get("gaps") if isinstance(payload, dict) else None
-                if not isinstance(llm_gaps, list):
-                    raise ValueError("LLM gap response missing 'gaps' list")
+            last_exc: Optional[Exception] = None
+            last_model = selected_model
+            batch_refined: Optional[list[dict[str, str]]] = None
+            for try_model in candidate_models:
+                last_model = try_model
+                try:
+                    resp = await call_json_chat_completion(
+                        client,
+                        model_name=try_model,
+                        temperature=0.1,
+                        max_tokens=6000,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        timeout=90.0,
+                    )
+                    if hasattr(auditor, "record_usage"):
+                        auditor.record_usage(resp, tier=usage_tier)
+                    raw_content = resp.choices[0].message.content or "{}"
+                    llm_gaps = parse_json_object_list(raw_content, "gaps")
 
-                by_key = {
-                    (str(item.get("gap_type") or ""), str(item.get("title") or "")): item
-                    for item in llm_gaps
-                    if isinstance(item, dict)
-                }
-                by_type = {str(item.get("gap_type") or ""): item for item in llm_gaps if isinstance(item, dict)}
-                refined: list[dict[str, str]] = []
-                for base_item in result_dicts:
-                    gtype = base_item["gap_type"]
-                    gtitle = base_item.get("title", "")
-                    update = by_key.get((gtype, gtitle)) or by_type.get(gtype)
-                    if update is None:
-                        refined.append(base_item)
-                        continue
-                    if update.get("is_valid") is False:
-                        continue
-                    merged = dict(base_item)
-                    if isinstance(update.get("title"), str) and update["title"].strip():
-                        merged["title"] = update["title"].strip()
-                    if isinstance(update.get("description"), str) and update["description"].strip():
-                        merged["description"] = update["description"].strip()
-                    if isinstance(update.get("recommendation"), str) and update["recommendation"].strip():
-                        merged["recommendation"] = update["recommendation"].strip()
-                    sev = str(update.get("severity") or "").upper().strip()
-                    if sev in {"HIGH", "MEDIUM", "LOW"}:
-                        merged["severity"] = sev
-                    refined.append(merged)
-                return (refined, warnings)
-            except Exception as exc:
-                last_exc = exc
+                    by_key = {
+                        (str(item.get("gap_type") or ""), str(item.get("title") or "")): item
+                        for item in llm_gaps
+                    }
+                    by_type = {str(item.get("gap_type") or ""): item for item in llm_gaps}
+                    chunk_out: list[dict[str, str]] = []
+                    for base_item in batch_dicts:
+                        gtype = base_item["gap_type"]
+                        gtitle = base_item.get("title", "")
+                        update = by_key.get((gtype, gtitle)) or by_type.get(gtype)
+                        if update is None:
+                            chunk_out.append(base_item)
+                            continue
+                        if update.get("is_valid") is False:
+                            continue
+                        merged = dict(base_item)
+                        if isinstance(update.get("title"), str) and update["title"].strip():
+                            merged["title"] = update["title"].strip()
+                        if isinstance(update.get("description"), str) and update["description"].strip():
+                            merged["description"] = update["description"].strip()
+                        if isinstance(update.get("recommendation"), str) and update["recommendation"].strip():
+                            merged["recommendation"] = update["recommendation"].strip()
+                        sev = str(update.get("severity") or "").upper().strip()
+                        if sev in {"HIGH", "MEDIUM", "LOW"}:
+                            merged["severity"] = sev
+                        chunk_out.append(merged)
+                    batch_refined = chunk_out
+                    break
+                except Exception as exc:
+                    last_exc = exc
 
-        msg = f"Цоорхойн LLM баталгаажуулалт амжилтгүй боллоо ({last_model}): {last_exc}"
-        logger.warning(msg)
-        warnings.append(msg)
-        if hasattr(auditor, "record_warning"):
-            auditor.record_warning(msg, is_fallback=True)
-        return (result_dicts, warnings)
+            if batch_refined is not None:
+                refined.extend(batch_refined)
+            else:
+                msg = f"Цоорхойн LLM баталгаажуулалт амжилтгүй боллоо ({last_model}): {last_exc}"
+                logger.warning(msg)
+                warnings.append(msg)
+                if hasattr(auditor, "record_warning"):
+                    auditor.record_warning(msg, is_fallback=True)
+                refined.extend(batch_dicts)
+
+        return (refined, warnings)
 
     async def analyze_with_optional_llm(
         self,

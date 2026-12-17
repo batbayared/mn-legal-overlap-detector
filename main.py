@@ -1319,6 +1319,14 @@ async def audit_draft_pdf(
         fname = file.filename or "draft_law.pdf"
         validate_uploaded_document(payload, fname)
         raw_pdf_text = await asyncio.to_thread(extract_pdf_text, payload)
+        if not raw_pdf_text.strip():
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Энэ PDF файлаас бичвэр уншигдсангүй (сканнердсан зураг хэлбэртэй PDF байж болзошгүй). "
+                    "Бичвэр хуулагддаг PDF, .docx файл оруулах эсвэл «Текст хуулах» табыг ашиглана уу."
+                ),
+            )
         clean_text, footnotes = clean_raw_legal_text(raw_pdf_text)
         cleaned = CleanedAct(
             title=Path(fname).stem.replace("_", " "),
@@ -1450,7 +1458,16 @@ async def create_audit_job(
         except DocumentValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         if doc_type == "pdf":
-            payload["draft_text"] = await asyncio.to_thread(extract_pdf_text, file_bytes)
+            extracted_pdf_text = await asyncio.to_thread(extract_pdf_text, file_bytes)
+            if not extracted_pdf_text.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Энэ PDF файлаас бичвэр уншигдсангүй (сканнердсан зураг хэлбэртэй PDF байж болзошгүй). "
+                        "Бичвэр хуулагддаг PDF, .docx файл оруулах эсвэл «Текст хуулах» табыг ашиглана уу."
+                    ),
+                )
+            payload["draft_text"] = extracted_pdf_text
         else:
             payload["docx_b64"] = base64.b64encode(file_bytes).decode("ascii")
         payload["filename"] = fname

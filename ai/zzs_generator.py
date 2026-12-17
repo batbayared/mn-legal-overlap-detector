@@ -168,40 +168,9 @@ ZZSLLMEnricher = Callable[
 
 def _parse_zzs_proposals_json(raw_content: str) -> list[dict[str, Any]]:
     """Parse ZZS LLM JSON output, salvaging complete proposal objects if truncated."""
-    cleaned_json = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        (raw_content or "{}").strip(),
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    try:
-        parsed_json = json.loads(cleaned_json)
-        if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("proposals"), list):
-            raise ValueError("LLM ZZS response missing 'proposals' list")
-        return [item for item in parsed_json["proposals"] if isinstance(item, dict)]
-    except json.JSONDecodeError as orig_exc:
-        match = re.search(r'"proposals"\s*:\s*\[', cleaned_json)
-        if not match:
-            raise orig_exc
-        decoder = json.JSONDecoder()
-        salvaged: list[dict[str, Any]] = []
-        pos = match.end()
-        length = len(cleaned_json)
-        while pos < length:
-            while pos < length and cleaned_json[pos] in " \t\r\n,":
-                pos += 1
-            if pos >= length or cleaned_json[pos] == "]" or cleaned_json[pos] != "{":
-                break
-            try:
-                obj, end_pos = decoder.raw_decode(cleaned_json, pos)
-            except json.JSONDecodeError:
-                break
-            if isinstance(obj, dict):
-                salvaged.append(obj)
-            pos = end_pos
-        if salvaged:
-            return salvaged
-        raise orig_exc
+    from llm_overlap_auditor import parse_json_object_list
+
+    return parse_json_object_list(raw_content, "proposals")
 
 
 class ZZSCompanionGenerator:
@@ -616,7 +585,15 @@ class ZZSCompanionGenerator:
         if not bundle_items or not use_llm:
             return (_build_bundle(bundle_items, "deterministic"), warnings)
 
-        client = (getattr(auditor, "client", None) or getattr(auditor, "_client", None)) if auditor is not None else None
+        client = (
+            (
+                auditor.get_client()
+                if hasattr(auditor, "get_client")
+                else (getattr(auditor, "client", None) or getattr(auditor, "_client", None))
+            )
+            if auditor is not None
+            else None
+        )
         if client is None:
             if auditor is not None:
                 msg = (
@@ -672,7 +649,8 @@ class ZZSCompanionGenerator:
             "- Зөвхөн өгөгдсөн хуулийн нэрс ба ХТтХ 29-30-ийг ашигла; өөр хуулийн нэр бүү зохио.\n"
             '- "provision_reference" талбарт ЗӨВХӨН товч зүйл, хэсэг, заалтын дугаар '
             '(жишээ нь: "6.1", "29.13", "Хавсралт 5.10") бичнэ үү; урт тайлбар эсвэл хуулийн нэр бүү бич.\n'
-            "- Томьёолол болон үндэслэлийг товч, хууль зүйн оновчтой найруулгаар бичнэ үү.\n"
+            "- Томьёолол болон үндэслэлийг товч (redraft_proposal болон rationale тус бүр 1–3 өгүүлбэр), "
+            "хууль зүйн оновчтой найруулгаар бичнэ үү.\n"
             "- Зөвхөн JSON объект буцаа: "
             '{"proposals": [{"index": 0, "provision_reference": "...", "redraft_proposal": "...", "rationale": "..."}]}'
         )
@@ -694,7 +672,7 @@ class ZZSCompanionGenerator:
                 client,
                 model_name=model_name,
                 temperature=0.15,
-                max_tokens=4096,
+                max_tokens=6000,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt_text},
@@ -787,6 +765,55 @@ class ZZSCompanionGenerator:
                         break
                     except Exception as exc:
                         batch_errors.append(f"{model_name}: {exc}")
+
+            if batch_items_out is None and len(batch_indices) > 1:
+                single_recovered: list[dict[str, Any]] = []
+                single_errors: list[str] = []
+                for idx in batch_indices:
+                    single_payload = {
+                        "draft_title": draft_title,
+                        "baseline_proposals": [
+                            {
+                                "index": idx,
+                                "proposal_type": bundle_items[idx]["proposal_type"],
+                                "target_law_title": bundle_items[idx]["target_law_title"],
+                                "provision_reference": bundle_items[idx]["provision_reference"],
+                                "verbatim_active_text": bundle_items[idx]["verbatim_active_text"][:500],
+                                "draft_conflict_excerpt": bundle_items[idx]["draft_conflict_excerpt"][:500],
+                                "baseline_redraft": bundle_items[idx]["redraft_proposal"],
+                                "baseline_rationale": bundle_items[idx]["rationale"],
+                            }
+                        ],
+                        "kg_insights_summary": kg_summary,
+                    }
+                    single_prompt = json.dumps(single_payload, ensure_ascii=False)
+                    item_ok: Optional[list[dict[str, Any]]] = None
+                    item_errs: list[str] = []
+                    for model_name in [strong_model, fallback_model]:
+                        if not model_name:
+                            continue
+                        try:
+                            item_ok = await _call_zzs_model(model_name, single_prompt, tier="tier2")
+                            break
+                        except Exception as exc:
+                            item_errs.append(f"{model_name}: {exc}")
+                    if item_ok:
+                        for item in item_ok:
+                            if isinstance(item, dict):
+                                item.setdefault("index", idx)
+                                single_recovered.append(item)
+                    elif item_errs:
+                        single_errors.append(f"#{idx + 1} ({'; '.join(item_errs)})")
+                if single_recovered:
+                    batch_items_out = single_recovered
+                if single_errors and not single_recovered:
+                    batch_errors = single_errors
+                elif single_errors:
+                    partial_warn = f"ЗЗС хэсэгчилсэн саналд LLM амжилтгүй: {'; '.join(single_errors)}"
+                    logger.warning(partial_warn)
+                    warnings.append(partial_warn)
+                    if hasattr(auditor, "record_warning"):
+                        auditor.record_warning(partial_warn, is_fallback=True)
 
             if batch_items_out is None:
                 warn = (

@@ -423,15 +423,53 @@ def _parse_json_payload(raw_text: str) -> dict[str, Any]:
     cleaned = (raw_text or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if not match:
             raise ValueError(f"LLM response is not valid JSON object: {cleaned[:160]}")
-        parsed = json.loads(match.group(0))
+        parsed = json.loads(match.group(0), strict=False)
     if not isinstance(parsed, dict):
         raise ValueError("LLM JSON payload must be an object")
     return parsed
+
+
+def parse_json_object_list(raw_content: str, list_key: str) -> list[dict[str, Any]]:
+    """Parse an LLM JSON payload containing ``list_key``, salvaging complete objects if truncated."""
+    cleaned = (raw_content or "{}").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    first_brace = cleaned.find("{")
+    if first_brace > 0:
+        cleaned = cleaned[first_brace:]
+
+    try:
+        parsed = json.loads(cleaned, strict=False)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get(list_key), list):
+            raise ValueError(f"LLM response missing '{list_key}' list")
+        return [item for item in parsed[list_key] if isinstance(item, dict)]
+    except json.JSONDecodeError as orig_exc:
+        match = re.search(rf'"{re.escape(list_key)}"\s*:\s*\[', cleaned)
+        if not match:
+            raise orig_exc
+        decoder = json.JSONDecoder(strict=False)
+        salvaged: list[dict[str, Any]] = []
+        pos = match.end()
+        length = len(cleaned)
+        while pos < length:
+            while pos < length and cleaned[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= length or cleaned[pos] == "]" or cleaned[pos] != "{":
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(cleaned, pos)
+            except json.JSONDecodeError:
+                break
+            if isinstance(obj, dict):
+                salvaged.append(obj)
+            pos = end_pos
+        if salvaged:
+            return salvaged
+        raise orig_exc
 
 
 def _coerce_audit_result(payload: dict[str, Any], candidate: CandidateOverlap) -> LegalAuditResult:
@@ -561,6 +599,8 @@ class LegislativeOverlapAuditor:
         self._client: Optional[AsyncOpenAI] = (
             AsyncOpenAI(api_key=self.api_key, base_url=self.base_url) if self.api_key else None
         )
+        self._owns_client: bool = self._client is not None
+        self._client_loop_id: Optional[int] = None
         self.last_warnings: list[str] = []
         self.usage_stats: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -579,6 +619,37 @@ class LegislativeOverlapAuditor:
     @client.setter
     def client(self, value: Optional[AsyncOpenAI]) -> None:
         self._client = value
+        self._owns_client = False
+        self._client_loop_id = None
+
+    def get_client(self) -> Optional[AsyncOpenAI]:
+        """Return a loop-safe AsyncOpenAI client, recreating it if bound to a closed/foreign loop."""
+        if self._client is None:
+            return None
+        if not self._owns_client:
+            return self._client
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            return self._client
+
+        inner = getattr(self._client, "_client", None)
+        is_closed = bool(getattr(inner, "is_closed", False))
+        if is_closed or (self._client_loop_id is not None and self._client_loop_id != loop_id):
+            self._client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
+        self._client_loop_id = loop_id
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the underlying AsyncOpenAI HTTP client before its event loop exits."""
+        if self._owns_client and self._client is not None:
+            try:
+                await self._client.close()
+            except Exception:
+                pass
+            self._client_loop_id = None
+            if self.api_key:
+                self._client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
 
     def record_usage(self, resp: Any, tier: str = "tier1") -> None:
         """Accumulate prompt/completion token counts and per-tier call counters."""
@@ -612,8 +683,11 @@ class LegislativeOverlapAuditor:
         candidate: CandidateOverlap,
         tier: str,
     ) -> LegalAuditResult:
+        client = self.get_client()
+        if client is None:
+            raise RuntimeError("LLM client is not configured")
         resp = await call_json_chat_completion(
-            self._client,
+            client,
             model_name=model_name,
             temperature=0.1,
             max_tokens=3000,

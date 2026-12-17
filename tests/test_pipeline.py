@@ -1129,3 +1129,204 @@ def test_health_endpoint_degraded_503_on_db_error(tmp_path: Path, monkeypatch: p
     data = resp.json()
     assert data["status"] == "degraded"
     assert "recovery mode" in data["error"]
+
+
+def test_auditor_get_client_recreates_across_closed_event_loops():
+    import asyncio
+    from types import SimpleNamespace
+
+    auditor = LegislativeOverlapAuditor(
+        api_key="test-loop-key",
+        model="openai/gpt-6.2-sol",
+        use_two_tier=False,
+        ai_mode="cloud",
+    )
+
+    async def _use_and_close():
+        c = auditor.get_client()
+        assert c is not None
+        await auditor.aclose()
+        return id(c)
+
+    first_id = asyncio.run(_use_and_close())
+    second_id = asyncio.run(_use_and_close())
+    assert first_id != second_id
+
+    # Injected mock client is preserved without closing/recreation
+    mock_client = SimpleNamespace(marker="injected")
+    auditor.client = mock_client  # type: ignore[assignment]
+    assert auditor.get_client() is mock_client
+
+
+@pytest.mark.asyncio
+async def test_gap_detector_salvages_truncated_json_and_batches(monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+
+    from ai.gap_detector import LegalGapDetector
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    provs = [
+        MongolianLegalParser().parse(
+            "\n".join(
+                [
+                    "1 дүгээр зүйл. Зорилт",
+                    "1.1. Энэ хуулийн зорилт нь мэдээллийн аюулгүй байдлыг хангахад оршино.",
+                    "2.1. Иргэн нууц задруулахыг хориглоно.",
+                    "3.1. Зөрчил гаргасан этгээдэд хяналт тавина.",
+                    "4.1. Шинэ тусгай зөвшөөрөл олгоно.",
+                ]
+            ),
+            "Цоорхойн багц туршилт",
+        )
+    ][0]
+
+    auditor = LegislativeOverlapAuditor(
+        api_key="",
+        model="openai/gpt-6.2-sol",
+        use_two_tier=False,
+        ai_mode="cloud",
+    )
+    calls: list[list[str]] = []
+
+    async def fake_create(**kwargs):
+        user_msg = kwargs["messages"][1]["content"]
+        marker = "Шалгах цоорхойн жагсаалт:\n"
+        batch_items = json.loads(user_msg.split(marker, 1)[1])
+        calls.append([item["gap_type"] for item in batch_items])
+        first = batch_items[0]
+        # Return truncated JSON ("Unterminated string") after the first complete object
+        truncated = (
+            '{"gaps": ['
+            + json.dumps(
+                {
+                    "gap_type": first["gap_type"],
+                    "title": first["title"],
+                    "is_valid": True,
+                    "severity": first["severity"],
+                    "description": "Шинэчилсэн товч дүгнэлт.",
+                    "recommendation": "Шинэчилсэн зөвлөмж.",
+                },
+                ensure_ascii=False,
+            )
+            + ', {"gap_type": "BROKEN", "description": "Дутуу тасарсан'
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=truncated))],
+            usage=SimpleNamespace(prompt_tokens=60, completion_tokens=40),
+        )
+
+    auditor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))  # type: ignore[assignment]
+    detector = LegalGapDetector()
+    gaps_out, warnings = await detector.analyze_with_llm(
+        provs,
+        auditor=auditor,
+        max_items=12,
+        full_text="\n".join(p.raw_text for p in provs.provisions),
+    )
+    assert warnings == []
+    assert any(g.get("description") == "Шинэчилсэн товч дүгнэлт." for g in gaps_out)
+    assert len(calls) >= 1
+    assert all(len(batch) <= 6 for batch in calls)
+
+
+@pytest.mark.asyncio
+async def test_zzs_generator_retries_single_item_on_unterminated_json(monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+
+    from ai.zzs_generator import ZZSCompanionGenerator
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    auditor = LegislativeOverlapAuditor(
+        api_key="",
+        model="openai/gpt-6.2-sol",
+        use_two_tier=False,
+        ai_mode="cloud",
+    )
+    call_sizes: list[int] = []
+
+    async def fake_create(**kwargs):
+        req_payload = json.loads(kwargs["messages"][1]["content"])
+        batch = req_payload["baseline_proposals"]
+        call_sizes.append(len(batch))
+        if len(batch) > 1:
+            # Simulate Unterminated string with zero complete objects on batch call
+            raw = '{"proposals": [{"index": 0, "redraft_proposal": "Тасарсан өгүүлбэр'
+        else:
+            item = batch[0]
+            raw = json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "index": item["index"],
+                            "provision_reference": item["provision_reference"],
+                            "redraft_proposal": f"Ганцаарчилсан амжилттай найруулга #{item['index']}",
+                            "rationale": "ХТтХ 29, 30 дугаар зүйл.",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=raw))],
+            usage=SimpleNamespace(prompt_tokens=40, completion_tokens=30),
+        )
+
+    auditor.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))  # type: ignore[assignment]
+    findings = [
+        {
+            "draft_provision_code": f"{i + 1}.1",
+            "draft_raw_text": f"{i + 1}.1. Зөрчил {i + 1}.",
+            "matched_act_title": f"Хууль {i + 1}",
+            "matched_provision_code": "2.1",
+            "matched_raw_text": "2.1. Хүчин төгөлдөр заалт.",
+            "overlap_type": "EXACT_DUPLICATE",
+            "severity": "MEDIUM",
+            "matched_source_url": "https://legalinfo.mn/mn/detail?lawId=11119",
+        }
+        for i in range(3)
+    ]
+    bundle, warnings = await ZZSCompanionGenerator().generate_with_llm(
+        draft_title="ЗЗС дахин оролдлогын туршилт",
+        findings=findings,
+        gap_findings=[],
+        kg_insights=[],
+        auditor=auditor,
+        max_proposals=3,
+        use_llm=True,
+    )
+    assert warnings == []
+    # Tries primary strong_model (3) and fallback_model (3), then retries each item individually (1, 1, 1)
+    assert call_sizes == [3, 3, 1, 1, 1]
+    assert bundle["engine"] == "llm"
+    assert [p["redraft_proposal"] for p in bundle["proposals"]] == [
+        "Ганцаарчилсан амжилттай найруулга #0",
+        "Ганцаарчилсан амжилттай найруулга #1",
+        "Ганцаарчилсан амжилттай найруулга #2",
+    ]
+
+
+def test_jobs_audit_rejects_empty_text_scanned_pdf_with_422(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from pypdf import PdfWriter
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'pdf_422.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "")
+    monkeypatch.setenv("AUTH_REQUIRED", "false")
+    init_runtime()
+
+    buf = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.write(buf)
+    blank_pdf = buf.getvalue()
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/jobs/audit",
+        files={"file": ("scanned_bill.pdf", blank_pdf, "application/pdf")},
+        data={"use_llm": "false", "use_celery": "false"},
+    )
+    assert resp.status_code == 422
+    assert "сканнердсан" in resp.json()["detail"]

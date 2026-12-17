@@ -547,7 +547,14 @@ class AuditJobManager:
                 "audit_warning": None,
                 **res.model_dump(),
             }
-        return asyncio.run(active_auditor.audit_pair(candidate, use_llm=True))
+        async def _audit_single() -> dict[str, Any]:
+            try:
+                return await active_auditor.audit_pair(candidate, use_llm=True)
+            finally:
+                if hasattr(active_auditor, "aclose"):
+                    await active_auditor.aclose()
+
+        return asyncio.run(_audit_single())
 
     def _load_active_kg_graph(self) -> list[dict[str, Any]]:
         if hasattr(self.legal_store, "list_kg_graph_for_active_acts"):
@@ -839,44 +846,48 @@ class AuditJobManager:
                     list[dict[str, Any]],
                 ]:
                     llm_warns: list[str] = []
-                    audit_sig = inspect.signature(active_auditor.audit_candidates)
-                    if "document_type" in audit_sig.parameters:
-                        findings_res = await active_auditor.audit_candidates(
-                            filtered_candidates,
-                            use_llm=True,
-                            max_concurrency=int(payload.get("max_concurrency", 5)),
+                    try:
+                        audit_sig = inspect.signature(active_auditor.audit_candidates)
+                        if "document_type" in audit_sig.parameters:
+                            findings_res = await active_auditor.audit_candidates(
+                                filtered_candidates,
+                                use_llm=True,
+                                max_concurrency=int(payload.get("max_concurrency", 5)),
+                                document_type=resolved_doc_type,
+                            )
+                        else:
+                            findings_res = await active_auditor.audit_candidates(
+                                filtered_candidates,
+                                use_llm=True,
+                                max_concurrency=int(payload.get("max_concurrency", 5)),
+                            )
+                        gaps_res, g_warns = await self.gap_detector.analyze_with_llm(
+                            parsed,
+                            auditor=active_auditor,
+                            full_text=full_text,
                             document_type=resolved_doc_type,
+                            store=self.legal_store,
+                            include_methodology=True,
                         )
-                    else:
-                        findings_res = await active_auditor.audit_candidates(
-                            filtered_candidates,
+                        llm_warns.extend(g_warns)
+                        graph = await asyncio.to_thread(self._load_active_kg_graph)
+                        kg_res = [
+                            asdict(k)
+                            for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, graph, findings_res)
+                        ]
+                        zzs_bundle, z_warns = await self.zzs_generator.generate_with_llm(
+                            parsed.title,
+                            [f for f in findings_res if f.get("overlap_type") != "NO_OVERLAP"],
+                            gaps_res,
+                            kg_res,
+                            auditor=active_auditor,
                             use_llm=True,
-                            max_concurrency=int(payload.get("max_concurrency", 5)),
                         )
-                    gaps_res, g_warns = await self.gap_detector.analyze_with_llm(
-                        parsed,
-                        auditor=active_auditor,
-                        full_text=full_text,
-                        document_type=resolved_doc_type,
-                        store=self.legal_store,
-                        include_methodology=True,
-                    )
-                    llm_warns.extend(g_warns)
-                    graph = await asyncio.to_thread(self._load_active_kg_graph)
-                    kg_res = [
-                        asdict(k)
-                        for k in await asyncio.to_thread(self.kg_analyzer.analyze, parsed, graph, findings_res)
-                    ]
-                    zzs_bundle, z_warns = await self.zzs_generator.generate_with_llm(
-                        parsed.title,
-                        [f for f in findings_res if f.get("overlap_type") != "NO_OVERLAP"],
-                        gaps_res,
-                        kg_res,
-                        auditor=active_auditor,
-                        use_llm=True,
-                    )
-                    llm_warns.extend(z_warns)
-                    return findings_res, gaps_res, kg_res, llm_warns, list(zzs_bundle.get("proposals") or [])
+                        llm_warns.extend(z_warns)
+                        return findings_res, gaps_res, kg_res, llm_warns, list(zzs_bundle.get("proposals") or [])
+                    finally:
+                        if hasattr(active_auditor, "aclose"):
+                            await active_auditor.aclose()
 
                 raw_findings, gaps_out, kg_out, llm_w, zzs_out = asyncio.run(_run_all_llm_sync())
                 warnings.extend(llm_w)
