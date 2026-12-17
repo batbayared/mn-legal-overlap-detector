@@ -71,7 +71,12 @@ from security.auth import (
     get_auth_manager,
     get_optional_user,
 )
-from security.validators import DocumentValidationError, extract_pdf_text, validate_uploaded_document
+from security.validators import (
+    DocumentValidationError,
+    extract_pdf_text,
+    inspect_pdf_text_layer,
+    validate_uploaded_document,
+)
 from workers.sse_stream import stream_audit_job_events
 from workers.tasks import AuditJobManager, InMemoryJobStore
 
@@ -1292,6 +1297,24 @@ async def audit_draft_docx(
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except HTTPException:
         raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/drafts/pdf/inspect")
+@limiter.limit("30/minute")
+async def inspect_draft_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    """Fast pre-check: page count and how many pages will need OCR (no OCR, no daily quota)."""
+    try:
+        payload = await file.read()
+        fname = file.filename or "draft_law.pdf"
+        return await asyncio.to_thread(inspect_pdf_text_layer, payload, fname)
+    except DocumentValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

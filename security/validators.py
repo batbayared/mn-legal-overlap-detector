@@ -8,7 +8,7 @@ import os
 import re
 import zipfile
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from lxml import etree
 from pypdf import PdfReader
@@ -221,6 +221,36 @@ def extract_pdf_text(
                     page_texts[idx] = ocr_clean
 
     return "\n\n".join(text for text in page_texts if text)
+
+
+OCR_ESTIMATED_SECONDS_PER_PAGE = 4
+
+
+def inspect_pdf_text_layer(
+    content: bytes,
+    filename: str = "document.pdf",
+    max_bytes: int = 10 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Count PDF pages and how many would be OCR'd by extract_pdf_text (pypdf only, no OCR is run)."""
+    doc_kind = validate_uploaded_document(content, filename=filename, max_bytes=max_bytes)
+    if doc_kind != "pdf":
+        raise DocumentValidationError("PDF файл шаардлагатай.", status_code=415)
+
+    reader = _validate_pdf_bytes(content)
+    pages = len(reader.pages)
+    ocr_enabled = _pdf_ocr_enabled()
+    ocr_pages = 0
+    if ocr_enabled:
+        candidates = sum(
+            1 for page in reader.pages if _non_space_len(_clean_page_text(page.extract_text() or "")) < OCR_MIN_TEXT_CHARS
+        )
+        ocr_pages = min(candidates, _pdf_ocr_max_pages())
+    return {
+        "pages": pages,
+        "ocr_pages": ocr_pages,
+        "ocr_enabled": ocr_enabled,
+        "estimated_seconds": ocr_pages * OCR_ESTIMATED_SECONDS_PER_PAGE,
+    }
 
 
 def _clean_page_text(raw_text: str) -> str:

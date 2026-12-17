@@ -605,6 +605,25 @@
     return finalReport;
   }
 
+  async function getPdfOcrNotice(file) {
+    // Pre-check scanned PDFs so the user knows why the upload takes long. Any failure -> null.
+    try {
+      if (!file || !file.name.toLowerCase().endsWith(".pdf")) return null;
+      const form = new FormData();
+      form.append("file", file);
+      const resp = await apiFetch("/api/v1/drafts/pdf/inspect", { method: "POST", body: form });
+      if (!resp.ok) return null;
+      const info = await resp.json();
+      const ocrPages = Number(info.ocr_pages) || 0;
+      if (ocrPages <= 0) return null;
+      const seconds = Number(info.estimated_seconds) || 0;
+      const eta = seconds < 60 ? "1 минут хүрэхгүй" : `ойролцоогоор ${Math.ceil(seconds / 60)} мин`;
+      return `Сканнердсан файл (${ocrPages} хуудас), OCR хийж байна… ${eta}`;
+    } catch {
+      return null;
+    }
+  }
+
   runAuditBtn.addEventListener("click", async () => {
     const threshold = thresholdSlider.value;
     const useLlm = useLlmToggle.checked;
@@ -624,6 +643,7 @@
 
     try {
       let data = null;
+      const ocrNotice = inputMode === "file" ? await getPdfOcrNotice(selectedFile) : null;
 
       if (useSse) {
         const form = new FormData();
@@ -643,7 +663,7 @@
         if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
         if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
 
-        updateSseProgress(0, 100, "Аудитын даалгавар бүртгэж байна...", 5);
+        updateSseProgress(0, 100, ocrNotice || "Аудитын даалгавар бүртгэж байна...", 5);
         const jobResp = await apiFetch("/api/v1/jobs/audit", {
           method: "POST",
           body: form
@@ -672,7 +692,12 @@
         if (selectedModel && selectedModel !== "auto") form.append("llm_model", selectedModel);
         if (useTwoTierParam) form.append("use_two_tier", useTwoTierParam);
 
+        if (ocrNotice) {
+          setAuditBusy(true, "OCR хийж байна...");
+          updateSseProgress(0, 100, ocrNotice, 5);
+        }
         const resp = await apiFetch(endpoint, { method: "POST", body: form });
+        if (ocrNotice) sseProgressWrap.style.display = "none";
         if (!resp.ok) {
           throw new Error(await extractErrorMessage(resp, "Шалгалтын алдаа"));
         }

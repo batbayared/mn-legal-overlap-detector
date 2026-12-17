@@ -161,3 +161,91 @@ def test_real_ocr_on_image_only_pdf():
 
     text = extract_pdf_text(buf.getvalue(), "scan.pdf")
     assert "Purpose" in text
+
+
+# ---------------------------------------------------------------------------
+# inspect_pdf_text_layer + POST /api/v1/drafts/pdf/inspect (fast pre-check, no OCR)
+# ---------------------------------------------------------------------------
+
+
+def _no_ocr(content: bytes, page_indexes: list[int]) -> dict[int, str]:
+    raise AssertionError("inspect must never run OCR")
+
+
+def test_inspect_text_pdf_has_no_ocr_pages(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(validators, "_ocr_pdf_pages", _no_ocr)
+    pdf = _pdf_with_pages(["Article 1. Purpose of this law is to regulate relations.", "Article 2. Scope of this law."])
+    assert validators.inspect_pdf_text_layer(pdf, "text.pdf") == {
+        "pages": 2,
+        "ocr_pages": 0,
+        "ocr_enabled": True,
+        "estimated_seconds": 0,
+    }
+
+
+def test_inspect_image_only_pdf_counts_all_pages(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(validators, "_ocr_pdf_pages", _no_ocr)
+    info = validators.inspect_pdf_text_layer(_blank_pdf(3), "scan.pdf")
+    assert info["pages"] == 3
+    assert info["ocr_pages"] == 3
+    assert info["estimated_seconds"] == 3 * validators.OCR_ESTIMATED_SECONDS_PER_PAGE
+
+
+def test_inspect_ocr_disabled_reports_zero(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PDF_OCR_ENABLED", "false")
+    info = validators.inspect_pdf_text_layer(_blank_pdf(2), "scan.pdf")
+    assert info == {"pages": 2, "ocr_pages": 0, "ocr_enabled": False, "estimated_seconds": 0}
+
+
+def test_inspect_ocr_pages_capped_by_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PDF_OCR_MAX_PAGES", "2")
+    info = validators.inspect_pdf_text_layer(_blank_pdf(5), "scan.pdf")
+    assert info["pages"] == 5
+    assert info["ocr_pages"] == 2
+
+
+def test_inspect_rejects_non_pdf():
+    with pytest.raises(validators.DocumentValidationError):
+        validators.inspect_pdf_text_layer(b"not a pdf", "scan.pdf")
+
+
+def test_inspect_endpoint_auth_and_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fastapi.testclient import TestClient
+
+    from main import app, init_runtime
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'inspect_api.db'}")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+    monkeypatch.setenv("DEV_SEED_USERS", "true")
+    monkeypatch.setenv("DEV_SEED_PASSWORD", "test-pass-123")
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-key-at-least-32-bytes")
+    monkeypatch.setattr(validators, "_ocr_pdf_pages", _no_ocr)
+    init_runtime()
+    client = TestClient(app)
+    url = "/api/v1/drafts/pdf/inspect"
+
+    r_unauth = client.post(url, files={"file": ("scan.pdf", _blank_pdf(2), "application/pdf")})
+    assert r_unauth.status_code == 401
+
+    token = client.post("/api/v1/auth/login", json={"username": "reader", "password": "test-pass-123"}).json()[
+        "access_token"
+    ]
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    r_scan = client.post(url, headers=hdr, files={"file": ("scan.pdf", _blank_pdf(2), "application/pdf")})
+    assert r_scan.status_code == 200
+    assert r_scan.json() == {
+        "pages": 2,
+        "ocr_pages": 2,
+        "ocr_enabled": True,
+        "estimated_seconds": 2 * validators.OCR_ESTIMATED_SECONDS_PER_PAGE,
+    }
+
+    text_pdf = _pdf_with_pages(["Article 1. Purpose of this law is to regulate relations."])
+    r_text = client.post(url, headers=hdr, files={"file": ("text.pdf", text_pdf, "application/pdf")})
+    assert r_text.status_code == 200
+    assert r_text.json()["ocr_pages"] == 0
+
+    r_bad = client.post(url, headers=hdr, files={"file": ("scan.pdf", b"not a pdf", "application/pdf")})
+    assert r_bad.status_code == 415
