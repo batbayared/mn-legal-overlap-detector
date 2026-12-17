@@ -470,6 +470,8 @@ HUB_LAW_HINTS = (
     "зөрчлийн тухай хууль",
     "эрүүгийн хууль",
 )
+# Node titles are normalized with normalize_term (commas stripped), so compare against normalized hints.
+_HUB_LAW_HINTS_NORM = tuple(normalize_term(h) for h in HUB_LAW_HINTS)
 
 
 def _canonicalize_law_name(name: str) -> str:
@@ -1352,7 +1354,7 @@ class KnowledgeGraphAnalyzer:
                 _register_direct(a_node.norm_title, "ALTERS_OR_CONTRADICTS", first_txt, "")
 
             # Domain-level contradiction/impact on hub laws (e.g. permit/environment hub laws)
-            if any(hub in a_node.norm_title for hub in HUB_LAW_HINTS):
+            if any(hub in a_node.norm_title for hub in _HUB_LAW_HINTS_NORM):
                 if "зөвшөөрөл" in a_node.norm_title and ("тусгай зөвшөөрөл" in draft_text_all or "зөвшөөрөл" in draft_text_all):
                     prov_hit = next(
                         (p for p in draft_parsed.provisions if "зөвшөөрөл" in p.raw_text.lower()),

@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Чиг үүргийн граф: хуулийн төслийн чиг үүргийн уялдааг шалгах</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700&family=PT+Serif:wght@700&subset=cyrillic&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #f5f3ec; --paper: #fbfaf6; --ink: #14231c;
+  --green: #0f3d2e; --green-2: #1f5c45; --green-soft: #e3ece5;
+  --muted: #56655d; --line: #d6dcd3;
+  --amber: #8a4b0f; --amber-soft: #f6eadb;
+  color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: "Onest", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  display: grid; place-items: center; min-height: 100vh; overflow: hidden;
+}
+
+/* ---------- Слайдын хүрээ ---------- */
+.slide {
+  container-type: inline-size;
+  width: min(96vw, calc(95vh * 16 / 9));
+  aspect-ratio: 16 / 9;
+  background: var(--paper);
+  border-radius: .6cqi;
+  box-shadow: 0 1px 2px rgba(20,35,28,.06), 0 8px 30px rgba(20,35,28,.07);
+  position: relative; overflow: hidden; display: none;
+}
+.slide.active { display: block; }
+.pad { position: absolute; inset: 0; padding: 4.2cqi 5cqi 3.4cqi; display: flex; flex-direction: column; }
+.band { position: absolute; left: 0; top: 0; bottom: 0; width: .8cqi; background: var(--green); }
+
+/* ---------- Гарчиг ---------- */
+.kicker { display: flex; align-items: center; gap: .8cqi; font-size: 1.05cqi; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--green-2); margin-bottom: 1.1cqi; }
+.kicker .n { display: inline-grid; place-items: center; width: 2.3cqi; height: 2.3cqi; border-radius: 50%; background: var(--green); color: #fff; font-size: 1.1cqi; letter-spacing: 0; }
+h1, h2 { font-family: "PT Serif", Georgia, serif; font-weight: 700; line-height: 1.08; letter-spacing: -.01em; color: var(--green); }
+h1 { font-size: 4.3cqi; }
+h2 { font-size: 3.3cqi; }
+.lead { font-size: 1.75cqi; line-height: 1.45; margin-top: 1.1cqi; max-width: 78cqi; }
+code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .92em; color: var(--green-2); }
+
+/* ---------- Карт ---------- */
+.card { background: #fff; border: 1px solid var(--line); border-radius: .7cqi; padding: 1.5cqi 1.6cqi; font-size: 1.35cqi; line-height: 1.42; }
+.card h3 { font-size: 1.5cqi; color: var(--green); font-weight: 600; margin-bottom: .6cqi; line-height: 1.25; }
+.card.solid { background: var(--green); color: #eef4ef; border-color: var(--green); }
+.card.solid h3 { color: #fff; }
+.card.soft  { background: var(--green-soft); border-color: var(--green-soft); }
+.card.risk  { border-left: .45cqi solid var(--amber); }
+.card p + p { margin-top: .6cqi; }
+
+/* ---------- Том тоо ---------- */
+.big  { font-family: "PT Serif", Georgia, serif; font-size: 3.4cqi; font-weight: 700; color: var(--green); line-height: 1; }
+.unit { font-size: 1.15cqi; color: var(--muted); margin-top: .5cqi; line-height: 1.3; }
+
+/* ---------- Мөр ---------- */
+.row { display: flex; gap: 1.1cqi; align-items: baseline; background: #fff; border: 1px solid var(--line); border-radius: .6cqi; font-size: 1.32cqi; line-height: 1.38; padding: 1cqi 1.4cqi; }
+.row .i { font-family: "PT Serif", Georgia, serif; font-weight: 700; font-size: 1.7cqi; color: var(--green); min-width: 1.6cqi; }
+.row.risk .i { color: var(--amber); }
+.row .who { font-size: 1.1cqi; color: var(--muted); }
+.rows { display: flex; flex-direction: column; gap: .8cqi; }
+
+/* ---------- Шошго ---------- */
+.tag { display: inline-block; font-size: .95cqi; font-weight: 600; letter-spacing: .03em; padding: .2cqi .7cqi; border-radius: 99px; border: 1px solid var(--green-2); color: var(--green-2); white-space: nowrap; line-height: 1.4; }
+.tag.ok   { background: var(--green-2); color: #fff; }
+.tag.plan { border-style: dashed; }
+.tag.gap  { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+
+/* ---------- Хүснэгт ---------- */
+.tbl { width: 100%; border-collapse: separate; border-spacing: 0; background: #fff; border: 1px solid var(--line); border-radius: .7cqi; font-size: 1.4cqi; line-height: 1.38; overflow: hidden; }
+.tbl th { background: var(--green-soft); color: var(--green); font-weight: 600; font-size: 1.05cqi; text-transform: uppercase; letter-spacing: .04em; text-align: left; padding: .9cqi 1.2cqi; }
+.tbl td { padding: 1.1cqi 1.2cqi; border-top: 1px solid var(--line); vertical-align: top; }
+.tbl td:first-child { font-weight: 600; color: var(--green); }
+.tbl .d { color: var(--amber); font-weight: 700; }
+.tbl.tight td { padding: .65cqi 1.1cqi; }
+.tbl.tight th { padding: .65cqi 1.1cqi; }
+
+/* ---------- Дүгнэлт ба эх сурвалж ---------- */
+.verdict { background: var(--green); color: #f1f6f2; border-radius: .7cqi; padding: 1.6cqi 2cqi; font-size: 1.6cqi; line-height: 1.4; }
+.src { margin-top: auto; padding-top: .8cqi; border-top: 1px solid var(--line); font-size: .92cqi; color: var(--muted); line-height: 1.4; }
+.src code { font-size: .95em; color: var(--muted); }
+
+/* ---------- Байршил ---------- */
+.body { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 1.4cqi; margin: 1.6cqi 0 1.2cqi; min-height: 0; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.6cqi; }
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.4cqi; }
+.split { display: grid; grid-template-columns: 1.15fr 1fr; gap: 2.2cqi; align-items: center; }
+.split.wide-left { grid-template-columns: 1.55fr 1fr; }
+.ex { margin-top: .9cqi; padding: .9cqi 1.1cqi; background: var(--paper); border: 1px dashed var(--line); border-radius: .5cqi; font-size: 1.18cqi; line-height: 1.42; color: var(--ink); }
+.ex b { color: var(--green-2); }
+.muted { color: var(--muted); }
+.diagram svg { width: 100%; height: auto; display: block; }
+.diagram { background: #fff; border: 1px solid var(--line); border-radius: .7cqi; padding: 1.2cqi; }
+
+/* ---------- Диаграмын тайлбар (бүх слайдад нэг) ---------- */
+.legend { display: flex; flex-wrap: wrap; gap: .5cqi 1.6cqi; font-size: 1.1cqi; color: var(--ink); align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: .55cqi; }
+.sw { display: inline-block; width: 2cqi; height: 1.2cqi; border-radius: .25cqi; }
+.sw.draft { background: #fff; border: .15cqi dashed var(--green-2); }
+.sw.active { background: var(--green-soft); border: .12cqi solid var(--green-2); }
+.sw.hub { background: var(--green-soft); border: .25cqi solid var(--green); }
+.sw.agency { width: 1.3cqi; height: 1.3cqi; border-radius: 50%; background: var(--green); }
+.ln { display: inline-block; width: 2.6cqi; height: 0; border-top: .22cqi solid var(--green); }
+.ln.ref { border-top-color: var(--muted); border-top-style: dashed; }
+.ln.alt { border-top-color: var(--amber); border-top-width: .3cqi; }
+
+/* ---------- Ажлын урсгал ---------- */
+.flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.4cqi 2.4cqi; }
+.step { position: relative; background: #fff; border: 1px solid var(--line); border-top: .4cqi solid var(--green-2); border-radius: .6cqi; padding: 1.2cqi 1.3cqi; font-size: 1.18cqi; line-height: 1.4; }
+.step .no { font-family: "PT Serif", Georgia, serif; font-weight: 700; font-size: 2cqi; color: var(--green); line-height: 1; }
+.step h3 { font-size: 1.42cqi; color: var(--green); margin: .5cqi 0 .4cqi; font-weight: 600; line-height: 1.25; }
+.step.kg { border-top-color: var(--green); background: var(--green-soft); }
+.step:not(.last)::after { content: ""; position: absolute; right: -1.85cqi; top: 50%; width: 1.3cqi; height: 1.3cqi; transform: translateY(-50%); background: var(--green-2); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.step.wrap::after { display: none; }
+
+/* ---------- Дэлгэцийн зураг ---------- */
+.shot { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: .5cqi; background: #fff; }
+.callouts { counter-reset: c; display: flex; flex-direction: column; gap: .75cqi; }
+.callouts .row { font-size: 1.22cqi; padding: .8cqi 1.2cqi; }
+
+/* ---------- Ишлэл ---------- */
+.quote { font-size: 1.18cqi; line-height: 1.42; padding: .7cqi 1cqi; border-left: .3cqi solid var(--green-2); background: var(--paper); margin-top: .55cqi; }
+.quote.draft { border-left-style: dashed; }
+.quote .lbl { display: block; font-size: .98cqi; font-weight: 600; color: var(--green-2); margin-bottom: .2cqi; }
+
+.fields { width: 100%; border-collapse: collapse; font-size: 1.12cqi; line-height: 1.32; }
+.fields td { padding: .42cqi .6cqi; border-top: 1px solid var(--line); vertical-align: top; }
+.fields tr:first-child td { border-top: 0; }
+.fields td:first-child { white-space: nowrap; font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--green-2); font-size: 1.02cqi; }
+
+/* ---------- Навигаци ---------- */
+.nav { position: fixed; right: 18px; bottom: 12px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; user-select: none; }
+
+/* Халилт гарвал */
+@media screen and (min-width: 761px), print {
+  .slide.compact h1    { font-size: 3.9cqi; }
+  .slide.compact .lead { font-size: 1.6cqi; }
+}
+
+/* Гар утас */
+@media screen and (max-width: 760px) {
+  .slide { width: calc(100vw - 32px); border-radius: 10px; }
+  h1 { font-size: 28px; } h2 { font-size: 23px; } .lead { font-size: 16px; }
+  .card { font-size: 15px; } .big { font-size: 30px; }
+  .tag { font-size: 11px; } .src { font-size: 12px; }
+}
+
+/* Экспорт (дэлгэцийн зураг авах): слайд яг 1920×1080 */
+html.export body { display: block; overflow: hidden; }
+html.export .slide { width: 1920px; border-radius: 0; box-shadow: none; }
+html.export .nav { display: none; }
+
+/* Хэвлэх: слайд бүр нэг хуудас */
+@page { size: 1920px 1080px; margin: 0; }
+@media print {
+  html, body { height: auto; }
+  body { display: block; overflow: visible; background: var(--paper); min-height: 0; }
+  .slide { display: block !important; width: 1920px; height: 1080px; aspect-ratio: auto; border-radius: 0; box-shadow: none; break-after: page; page-break-after: always; }
+  .slide:last-of-type { break-after: auto; page-break-after: auto; }
+  .nav { display: none; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+</style>
+</head>
+<body>
+
+<!-- ============ 1. Нүүр ============ -->
+<section class="slide" id="s1">
+  <div class="band"></div>
+  <div class="pad">
+    <div class="kicker">Хууль тогтоомжийн давхардал илрүүлэх систем · модулийн тайлбар</div>
+    <div class="body" style="justify-content:center; gap:2cqi;">
+      <div>
+        <h1>Чиг үүргийн граф</h1>
+        <p class="lead">Хуулийн төсөл ба хүчин төгөлдөр хуулийн чиг үүргийн уялдааг шалгах арга: байгууллагад давхар олгосон чиг үүрэг, суурь хуулиар дамжих дам нөлөөллийг илрүүлнэ.</p>
+      </div>
+      <div class="grid4">
+        <div class="card"><div class="big">720</div><div class="unit">хүчин төгөлдөр хууль корпуст</div></div>
+        <div class="card"><div class="big">130 022</div><div class="unit">тэдгээрийн заалт</div></div>
+        <div class="card"><div class="big">4 848</div><div class="unit">«чиг үүрэг олгосон» холбоос</div></div>
+        <div class="card"><div class="big">3 320</div><div class="unit">«иш татсан» холбоос</div></div>
+      </div>
+      <p class="muted" style="font-size:1.3cqi; line-height:1.45;">Хуульч, хууль боловсруулагч, төрийн албан хаагчид зориулав. 12, 13-р слайд техникийн хавсралт.</p>
+    </div>
+    <p class="src">Эх сурвалж: системийн PostgreSQL (pgvector) корпус, хүснэгт <code>legal_acts</code>, <code>legal_provisions</code>, <code>kg_edges</code>; шүүлт <code>status = 'active'</code>, <code>is_draft = false</code>; 2026-12-17-ны тооллого.</p>
+  </div>
+</section>
+
+<!-- ============ 2. Асуудал ============ -->
+<section class="slide" id="s2">
+  <div class="pad">
+    <div class="kicker"><span class="n">1</span>Асуудал</div>
+    <h2>Давхар чиг үүрэг ба дам нөлөөлөл</h2>
+    <p class="lead">Төслийн текстэд аль нь ч шууд харагдахгүй. Хүчин төгөлдөр хуулиудтай тулгаж байж олно.</p>
+    <div class="body">
+      <div class="grid2">
+        <div class="card risk">
+          <h3>Чиг үүргийн давхардал</h3>
+          <p>Төсөл байгууллагад чиг үүрэг олгоно. Ижил чиглэлийн чиг үүргийг тэр байгууллагад хүчин төгөлдөр хууль аль хэдийн олгосон байна. Аль хуулийн дагуу хэрэгжүүлэх, хэн хариуцах нь тодорхойгүй болно.</p>
+          <div class="ex"><b>Демо төсөл, 4.1:</b> Байгаль орчин, уур амьсгалын өөрчлөлтийн яам байгаль орчинд нөлөөлөх байдлын үнэлгээг хянаж, дүгнэлт гаргана. Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хуулийн 5.1 энэ чиг үүргийг байгаль орчны асуудал эрхэлсэн төв байгууллагад аль хэдийн өгсөн.</div>
+        </div>
+        <div class="card risk">
+          <h3>Дам нөлөөлөл</h3>
+          <p>Төсөл суурь хуулийн зохицуулалтыг өөрчилнө. Тэр суурь хуулийг иш татдаг хуулиуд өөрчлөлтийн нөлөөг хүлээнэ. Боловсруулагч эдгээр хуулийг тусад нь хайж олох хэрэгтэй болдог.</p>
+          <div class="ex"><b>Демо төсөл, 5.2:</b> тусгай зөвшөөрлийн өргөдлийг ажлын 5 өдөрт шийдвэрлэнэ. Зөвшөөрөл, мэдэгдлийн тухай хуулийг Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хуулийн 10.3, Байгаль орчныг хамгаалах тухай хуулийн 31.2 иш татдаг.</div>
+        </div>
+      </div>
+      <div class="verdict">Чиг үүргийн граф эдгээр хоёр нөхцөлийг төсөл бүрт хайж, хуульчид шалгах жагсаалт өгнө: аль хууль, аль заалт, ямар эрсдэлтэй.</div>
+    </div>
+    <p class="src">Жишээ: системийн «Демо горим» (<code>GET /api/v1/demo</code>, <code>main.py</code>, <code>demo_audit</code>). Демо төсөл ба түүний заалтыг тайлбарт зориулж бэлтгэсэн.</p>
+  </div>
+</section>
+
+<!-- ============ 3. Граф гэж юу вэ ============ -->
+<section class="slide" id="s3">
+  <div class="pad">
+    <div class="kicker"><span class="n">2</span>Ойлголт</div>
+    <h2>Граф: хууль, байгууллага ба тэдгээрийн холбоос</h2>
+    <p class="lead">Систем хууль, төсөл, байгууллагыг зангилаа болгож, тэдгээрийн харилцааг сумаар холбоно. Сум бүр заалтын дугаар авч явна.</p>
+    <div class="body">
+      <div class="split wide-left">
+        <div class="diagram">
+          <svg viewBox="0 0 1000 540" font-family="Onest, sans-serif" role="img" aria-label="Графын хоёр хэв шинж">
+            <defs>
+              <marker id="s3g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f3d2e"/></marker>
+              <marker id="s3m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#56655d"/></marker>
+              <marker id="s3a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a4b0f"/></marker>
+            </defs>
+            <text x="20" y="34" font-size="20" font-weight="600" fill="#1f5c45" letter-spacing="1.5">ЧИГ ҮҮРЭГ ОЛГОХ</text>
+            <rect x="20" y="85" width="240" height="96" rx="10" fill="#fff" stroke="#1f5c45" stroke-width="2.5" stroke-dasharray="9 6"/>
+            <text x="140" y="128" font-size="23" text-anchor="middle" fill="#14231c" font-weight="600">Хуулийн төсөл</text>
+            <text x="140" y="156" font-size="18" text-anchor="middle" fill="#56655d">draft</text>
+            <circle cx="500" cy="133" r="78" fill="#0f3d2e"/>
+            <text x="500" y="130" font-size="22" text-anchor="middle" fill="#fff" font-weight="600">Байгууллага</text>
+            <text x="500" y="156" font-size="17" text-anchor="middle" fill="#cfe0d5">agency</text>
+            <rect x="740" y="78" width="240" height="110" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+            <text x="860" y="114" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">Хүчин төгөлдөр</text>
+            <text x="860" y="140" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">хууль</text>
+            <text x="860" y="172" font-size="17" text-anchor="middle" fill="#56655d">active</text>
+            <line x1="262" y1="133" x2="418" y2="133" stroke="#0f3d2e" stroke-width="3.5" marker-end="url(#s3g)"/>
+            <line x1="738" y1="133" x2="582" y2="133" stroke="#0f3d2e" stroke-width="3.5" marker-end="url(#s3g)"/>
+            <text x="340" y="115" font-size="18" text-anchor="middle" fill="#0f3d2e">чиг үүрэг</text>
+            <text x="340" y="164" font-size="18" text-anchor="middle" fill="#0f3d2e">олгосон</text>
+            <text x="660" y="115" font-size="18" text-anchor="middle" fill="#0f3d2e">чиг үүрэг</text>
+            <text x="660" y="164" font-size="18" text-anchor="middle" fill="#0f3d2e">олгосон</text>
+
+            <line x1="20" y1="262" x2="980" y2="262" stroke="#d6dcd3" stroke-width="1.5"/>
+
+            <text x="20" y="312" font-size="20" font-weight="600" fill="#1f5c45" letter-spacing="1.5">ИШ ТАТАХ, ӨӨРЧЛӨХ</text>
+            <rect x="20" y="370" width="240" height="96" rx="10" fill="#fff" stroke="#1f5c45" stroke-width="2.5" stroke-dasharray="9 6"/>
+            <text x="140" y="413" font-size="23" text-anchor="middle" fill="#14231c" font-weight="600">Хуулийн төсөл</text>
+            <text x="140" y="441" font-size="18" text-anchor="middle" fill="#56655d">draft</text>
+            <rect x="385" y="358" width="230" height="120" rx="10" fill="#e3ece5" stroke="#0f3d2e" stroke-width="5"/>
+            <text x="500" y="398" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">Суурь (зангилаа)</text>
+            <text x="500" y="424" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">хууль</text>
+            <text x="500" y="458" font-size="17" text-anchor="middle" fill="#56655d">hub</text>
+            <rect x="740" y="363" width="240" height="110" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+            <text x="860" y="399" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">Хамааралтай</text>
+            <text x="860" y="425" font-size="22" text-anchor="middle" fill="#14231c" font-weight="600">хууль</text>
+            <text x="860" y="457" font-size="17" text-anchor="middle" fill="#56655d">downstream</text>
+            <line x1="262" y1="418" x2="377" y2="418" stroke="#8a4b0f" stroke-width="4.5" marker-end="url(#s3a)"/>
+            <line x1="738" y1="418" x2="623" y2="418" stroke="#56655d" stroke-width="3.5" stroke-dasharray="10 6" marker-end="url(#s3m)"/>
+            <text x="320" y="400" font-size="18" text-anchor="middle" fill="#8a4b0f">өөрчилсөн /</text>
+            <text x="320" y="450" font-size="18" text-anchor="middle" fill="#8a4b0f">зөрчилтэй</text>
+            <text x="680" y="400" font-size="18" text-anchor="middle" fill="#56655d">иш</text>
+            <text x="680" y="450" font-size="18" text-anchor="middle" fill="#56655d">татсан</text>
+            <text x="20" y="520" font-size="18" fill="#56655d">Сумны чиглэл: заалт агуулсан хуулиас зорилтот зангилаа руу.</text>
+          </svg>
+        </div>
+        <div class="rows">
+          <div class="card">
+            <h3>Зангилаа (<code>kind</code>)</h3>
+            <div class="legend" style="flex-direction:column; align-items:flex-start; font-size:1.22cqi; gap:.55cqi;">
+              <span><i class="sw draft"></i>Хуулийн төсөл</span>
+              <span><i class="sw active"></i>Хүчин төгөлдөр хууль</span>
+              <span><i class="sw agency"></i>Байгууллага</span>
+              <span><i class="sw hub"></i>Суурь (зангилаа) хууль</span>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Холбоос (<code>relation</code>)</h3>
+            <div class="legend" style="flex-direction:column; align-items:flex-start; font-size:1.22cqi; gap:.55cqi;">
+              <span><i class="ln"></i>чиг үүрэг олгосон</span>
+              <span><i class="ln ref"></i>иш татсан</span>
+              <span><i class="ln alt"></i>өөрчилсөн / зөрчилтэй</span>
+            </div>
+          </div>
+          <p class="muted" style="font-size:1.15cqi; line-height:1.4;">Хамааралтай хууль бол корпус дахь хүчин төгөлдөр хууль; диаграмд зөвхөн гинжин дэх байрлалаар нь ялгана.</p>
+        </div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>ai/kg_analyzer.py</code> (<code>KGOverlapInsight.graph</code>, <code>_InsightGraphBuilder</code>; <code>kind</code> ∈ draft, active, agency, hub, downstream); <code>static/app.js</code> (<code>KG_RELATION_LABELS</code>).</p>
+  </div>
+</section>
+
+<!-- ============ 4. Ажлын урсгал ============ -->
+<section class="slide" id="s4">
+  <div class="pad">
+    <div class="kicker"><span class="n">3</span>Ажлын урсгал</div>
+    <h2>Төслөөс дүгнэлт хүртэл долоон алхам</h2>
+    <div class="body">
+      <div class="flow">
+        <div class="step"><div class="no">1</div><h3>Төсөл оруулах</h3>.docx, .pdf файл эсвэл эх бичвэр. Скан PDF-ийг OCR-оор уншина.</div>
+        <div class="step"><div class="no">2</div><h3>Заалтад задлах</h3>Зүйл, хэсэг, заалт бүрийг дугаартай нь салгаж, тодорхойлсон нэр томьёог ялгана.</div>
+        <div class="step"><div class="no">3</div><h3>Утга ялгах</h3>Заалт бүрээс байгууллага, чиглэл, иш татсан хууль, үйлдлийн түлхүүр үгийг гаргана.</div>
+        <div class="step wrap kg"><div class="no">4</div><h3>Корпустай холбох</h3>Хүчин төгөлдөр 720 хуулийн хадгалсан холбоос, заалт, нэр томьёог ачаална.</div>
+        <div class="step kg"><div class="no">5</div><h3>Хоёр хэв шинж хайх</h3>Чиг үүргийн давхардал ба дам нөлөөлөл. Үндсэн давхардлын шинжилгээний дүн нэмэлт дохио болно.</div>
+        <div class="step kg"><div class="no">6</div><h3>Эрсдэл, зөвлөмж</h3>Өндөр эсвэл дунд түвшин, ХТтХ-ийн зүйл заасан зөвлөмж, эх заалтын ишлэл.</div>
+        <div class="step last"><div class="no">7</div><h3>Дэлгэцэнд харуулах</h3>Тоон дүн, Байгууллага × Хууль хүснэгт, диаграмтай карт.</div>
+        <div class="card solid" style="font-size:1.2cqi; padding:1.2cqi 1.3cqi;"><h3>4–6-р алхам</h3>Тогтсон дүрмээр ажиллана. Хэлний загвар (LLM) дуудахгүй, ижил оролтод ижил үр дүн өгнө.</div>
+      </div>
+      <div class="legend"><span><i class="sw active" style="background:#fff"></i>Ерөнхий шинжилгээний алхам</span><span><i class="sw active"></i>Чиг үүргийн графын алхам</span></div>
+    </div>
+    <p class="src">Эх сурвалж: <code>main.py</code> <code>_run_audit_pipeline</code> (KG дуудлага ≈774-р мөр); <code>db/postgres_store.py</code> <code>list_kg_graph_for_active_acts</code>; <code>ai/kg_analyzer.py</code> <code>KnowledgeGraphAnalyzer.analyze</code>, <code>_normalize_parsed_act</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 5. Илрүүлэлт 1 ============ -->
+<section class="slide" id="s5">
+  <div class="pad">
+    <div class="kicker"><span class="n">4</span>Илрүүлэлт 1 · <code style="color:inherit">MANDATE_COLLISION</code></div>
+    <h2>Чиг үүргийн давхардал</h2>
+    <div class="body">
+      <div class="split">
+        <div class="rows">
+          <div class="row"><span class="i">1</span><span>Төслийн заалтаас байгууллагыг олно. УИХ, Ерөнхийлөгчийг хасна: хэрэгжүүлэгч байгууллагын жагсаалтад ороогүй.</span></div>
+          <div class="row"><span class="i">2</span><span>Корпусаас тэр байгууллагад чиг үүрэг олгосон хүчин төгөлдөр заалтуудыг авна.</span></div>
+          <div class="row"><span class="i">3</span><span>Хоёр заалтын чиглэлийг (9 бүлэг) тулгана. Хоёулаа тодорхой чиглэлтэй боловч нийтлэг чиглэлгүй бол алгасна.</span></div>
+          <div class="row"><span class="i">4</span><span>Нийтлэг чиглэл олдоогүй үед үгийн ижил төстэй байдал 0.25-аас бага бол алгасна. Байгууллагын нэрийг хасаж тооцно.</span></div>
+          <div class="row"><span class="i">5</span><span>«Байгууллага + чиглэл» хос бүр нэг карт болно. Нэг хуулийг нэг картад нэг удаа тоолно.</span></div>
+        </div>
+        <div>
+          <div class="diagram">
+            <svg viewBox="0 0 760 520" font-family="Onest, sans-serif" role="img" aria-label="Давхардлын диаграм">
+              <defs>
+                <marker id="s5g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#0f3d2e"/></marker>
+              </defs>
+              <circle cx="370" cy="260" r="118" fill="none" stroke="#8a4b0f" stroke-width="3" stroke-dasharray="10 7"/>
+              <circle cx="370" cy="260" r="92" fill="#0f3d2e"/>
+              <text x="370" y="252" font-size="22" text-anchor="middle" fill="#fff" font-weight="600">Байгууллага</text>
+              <text x="370" y="280" font-size="18" text-anchor="middle" fill="#cfe0d5">+ чиглэл</text>
+              <text x="370" y="408" font-size="19" text-anchor="middle" fill="#8a4b0f" font-weight="600">давхардал</text>
+              <rect x="10" y="212" width="160" height="96" rx="10" fill="#fff" stroke="#1f5c45" stroke-width="2.5" stroke-dasharray="9 6"/>
+              <text x="90" y="254" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">Төсөл</text>
+              <text x="90" y="282" font-size="18" text-anchor="middle" fill="#56655d">заалт 4.1</text>
+              <rect x="580" y="40" width="170" height="96" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="665" y="82" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">Хууль A</text>
+              <text x="665" y="110" font-size="18" text-anchor="middle" fill="#56655d">заалт 15.1</text>
+              <rect x="580" y="384" width="170" height="96" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="665" y="426" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">Хууль B</text>
+              <text x="665" y="454" font-size="18" text-anchor="middle" fill="#56655d">заалт 5.1</text>
+              <line x1="172" y1="260" x2="268" y2="260" stroke="#0f3d2e" stroke-width="3.5" marker-end="url(#s5g)"/>
+              <line x1="580" y1="118" x2="452" y2="196" stroke="#0f3d2e" stroke-width="3.5" marker-end="url(#s5g)"/>
+              <line x1="580" y1="402" x2="452" y2="324" stroke="#0f3d2e" stroke-width="3.5" marker-end="url(#s5g)"/>
+            </svg>
+          </div>
+          <div class="legend" style="margin-top:.8cqi;"><span><i class="sw draft"></i>Төсөл</span><span><i class="sw active"></i>Хүчин төгөлдөр хууль</span><span><i class="sw agency"></i>Байгууллага</span><span><i class="ln"></i>чиг үүрэг олгосон</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="src">Үгийн ижил төстэй байдал: хоёр заалтын язгуурласан үгсийн Жаккардын индекс (нийтлэг үг ÷ нийт үг). Эх сурвалж: <code>ai/kg_analyzer.py</code> 1196–1303-р мөр, <code>IMPLEMENTING_AGENCY_NAMES</code>, <code>DOMAIN_KEYWORDS</code>; <code>mn_legal_overlap_mvp.py</code> <code>lexical_jaccard</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 6. Илрүүлэлт 2 ============ -->
+<section class="slide" id="s6">
+  <div class="pad">
+    <div class="kicker"><span class="n">5</span>Илрүүлэлт 2 · <code style="color:inherit">CASCADE_IMPACT</code></div>
+    <h2>Дам нөлөөлөл</h2>
+    <div class="body">
+      <div class="split" style="grid-template-columns: 1fr 1.08fr;">
+        <div class="rows">
+          <div class="card" style="padding:1.2cqi 1.4cqi;">
+            <h3>Алхам 1. Төсөл шууд хүрсэн хуулийг олох</h3>
+            <ul style="padding-left:1.4cqi; font-size:1.2cqi; line-height:1.42;">
+              <li>Төсөл хуулийг нэрээр нь иш татсан (холбоос: <b>иш татсан</b>)</li>
+              <li>Хуулийн нэрийн үндэс (5+ тэмдэгт) төслийн нэрэнд орсон</li>
+              <li>Төсөл ба хууль ижил нэр томьёо тодорхойлсон</li>
+              <li>Зөвшөөрөл, байгаль орчны суурь хуулийн сэдэв төсөлд гарсан</li>
+              <li>Үндсэн шинжилгээ тухайн хуультай зөрчил, давхардал, нэр томьёоны зөрчил олсон</li>
+            </ul>
+            <p style="font-size:1.12cqi; margin-top:.5cqi;" class="muted">Сүүлийн дөрөв: <b style="color:var(--amber)">өөрчилсөн / зөрчилтэй</b>.</p>
+          </div>
+          <div class="card" style="padding:1.2cqi 1.4cqi;">
+            <h3>Алхам 2. Зангилаа хуулиас хоёр тийш алхах</h3>
+            <p style="font-size:1.2cqi;"><b>Ухрах:</b> зангилааг иш татдаг хууль, түүнийг иш татдаг хууль гэх мэт. <b>Урагшлах:</b> зангилааны иш татсан хуулиуд. Гинжинд хамгийн ихдээ 4 хууль (зангилаа + 3 алхам), хууль бүрийг нэг удаа.</p>
+          </div>
+        </div>
+        <div>
+          <div class="diagram">
+            <svg viewBox="0 0 820 560" font-family="Onest, sans-serif" role="img" aria-label="Дам нөлөөллийн гинж">
+              <defs>
+                <marker id="s6m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#56655d"/></marker>
+                <marker id="s6a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a4b0f"/></marker>
+              </defs>
+              <text x="470" y="30" font-size="17" fill="#56655d" font-weight="600" letter-spacing="1">УХРАХ ГИНЖ</text>
+              <rect x="10" y="232" width="150" height="90" rx="10" fill="#fff" stroke="#1f5c45" stroke-width="2.5" stroke-dasharray="9 6"/>
+              <text x="85" y="285" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">Төсөл</text>
+              <rect x="235" y="220" width="190" height="114" rx="10" fill="#e3ece5" stroke="#0f3d2e" stroke-width="5"/>
+              <text x="330" y="270" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">Зангилаа</text>
+              <text x="330" y="297" font-size="21" text-anchor="middle" fill="#14231c" font-weight="600">хууль</text>
+              <rect x="470" y="50" width="150" height="84" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="545" y="99" font-size="20" text-anchor="middle" fill="#14231c" font-weight="600">Хууль A</text>
+              <rect x="660" y="50" width="150" height="84" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="735" y="99" font-size="20" text-anchor="middle" fill="#14231c" font-weight="600">Хууль B</text>
+              <rect x="470" y="200" width="150" height="84" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="545" y="249" font-size="20" text-anchor="middle" fill="#14231c" font-weight="600">Хууль C</text>
+              <rect x="470" y="420" width="150" height="84" rx="10" fill="#e3ece5" stroke="#1f5c45" stroke-width="2.5"/>
+              <text x="545" y="469" font-size="20" text-anchor="middle" fill="#14231c" font-weight="600">Хууль D</text>
+              <text x="470" y="540" font-size="17" fill="#56655d" font-weight="600" letter-spacing="1">УРАГШЛАХ ГИНЖ</text>
+              <line x1="162" y1="277" x2="227" y2="277" stroke="#8a4b0f" stroke-width="4.5" marker-end="url(#s6a)"/>
+              <line x1="490" y1="134" x2="412" y2="214" stroke="#56655d" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#s6m)"/>
+              <line x1="660" y1="92" x2="628" y2="92" stroke="#56655d" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#s6m)"/>
+              <line x1="470" y1="250" x2="433" y2="262" stroke="#56655d" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#s6m)"/>
+              <line x1="400" y1="336" x2="488" y2="414" stroke="#56655d" stroke-width="3" stroke-dasharray="9 6" marker-end="url(#s6m)"/>
+              <text x="660" y="250" font-size="17" fill="#56655d">A, C зангилааг</text>
+              <text x="660" y="272" font-size="17" fill="#56655d">иш татна;</text>
+              <text x="660" y="294" font-size="17" fill="#56655d">B нь A-г иш татна</text>
+              <text x="660" y="455" font-size="17" fill="#56655d">Зангилаа D-г</text>
+              <text x="660" y="477" font-size="17" fill="#56655d">иш татна</text>
+            </svg>
+          </div>
+          <div class="legend" style="margin-top:.8cqi;"><span><i class="sw draft"></i>Төсөл</span><span><i class="sw hub"></i>Зангилаа хууль</span><span><i class="sw active"></i>Хүчин төгөлдөр хууль</span><span><i class="ln alt"></i>өөрчилсөн / зөрчилтэй</span><span><i class="ln ref"></i>иш татсан</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>ai/kg_analyzer.py</code> 1305–1522-р мөр: <code>_register_direct</code>, <code>HUB_LAW_HINTS</code>, ухрах ба урагшлах BFS (<code>len(chain) &gt;= 4</code> үед зогсоно); үндсэн шинжилгээний төрөл <code>NORM_CONTRADICTION</code>, <code>EXACT_DUPLICATE</code>, <code>TERM_CONFLICT</code>, <code>MANDATE_OVERLAP</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 7. Эрсдэлийн түвшин ============ -->
+<section class="slide" id="s7">
+  <div class="pad">
+    <div class="kicker"><span class="n">6</span>Эрсдэлийн түвшин</div>
+    <h2>Өндөр ба дунд эрсдэлийг тогтоох дүрэм</h2>
+    <div class="body">
+      <table class="tbl">
+        <thead><tr><th style="width:20%">Илрүүлэлт</th><th style="width:47%">Өндөр эрсдэл (HIGH)</th><th>Дунд эрсдэл (MEDIUM)</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Чиг үүргийн давхардал</td>
+            <td>Аль нэг нөхцөл хангагдвал:<br>
+              <span class="d">а)</span> 2 буюу түүнээс олон хүчин төгөлдөр хууль ижил чиг үүрэг олгосон;<br>
+              <span class="d">б)</span> аль нэг хуулийн заалттай үгийн ижил төстэй байдал 0.22 буюу түүнээс их;<br>
+              <span class="d">в)</span> хоёр заалтад ижил үйлдлийн түлхүүр үг байна.</td>
+            <td>Ганц хууль давхцсан, ижил төстэй байдал 0.22-оос бага, нийтлэг үйлдлийн үггүй.</td>
+          </tr>
+          <tr>
+            <td>Дам нөлөөлөл</td>
+            <td>Төсөл зангилаа хуулийг <b>өөрчилсөн / зөрчилтэй</b>, эсвэл зангилааг иш татдаг хууль (ухрах гинж) олдсон.</td>
+            <td>Төсөл зангилааг зөвхөн иш татсан, зөвхөн урагшлах гинж олдсон.</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="grid2">
+        <div class="card soft" style="font-size:1.22cqi;"><h3>Үйлдлийн түлхүүр үг (9)</h3>хяналт · зөвшөөрөл · журам батал · бүртгэх · үнэлгээ · бодлого · хэрэгжүүл · зохицуул · нөхөн сэргээ</div>
+        <div class="card risk" style="font-size:1.22cqi;"><h3>Хоёр өөр босго</h3>0.25 нь давхардлыг бүртгэх эсэхийг (нийтлэг чиглэлгүй үед) шийднэ. 0.22 нь бүртгэсэн давхардлын түвшинг шийднэ. «Бага» түвшинг энэ модуль гаргадаггүй.</div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>ai/kg_analyzer.py</code>: <code>any_high = len(active_hits) &gt;= 2</code>, <code>lex &gt;= 0.22 or has_shared_action</code> (1261–1264, 1286-р мөр); <code>is_high = rel_label == "ALTERS_OR_CONTRADICTS" or bool(downstream_chains)</code> (1500-р мөр); <code>ACTION_HINTS</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 8. Дэлгэц 1 ============ -->
+<section class="slide" id="s8">
+  <div class="pad">
+    <div class="kicker"><span class="n">7</span>Үр дүнг унших</div>
+    <h2>Тоон дүн ба «Байгууллага × Хууль» хүснэгт</h2>
+    <div class="body" style="gap:1.1cqi;">
+      <img class="shot" src="assets/kg-overview.png" alt="Тоон дүнгийн хавтан" style="width:70cqi; align-self:center;">
+      <img class="shot" src="assets/kg-matrix.png" alt="Байгууллага × Хууль хүснэгт" style="width:70cqi; align-self:center;">
+      <div class="grid4" style="gap:1cqi;">
+        <div class="row" style="font-size:1.15cqi;"><span class="i">1</span><span>Гурван тоо: давхардал, дам нөлөөлөл, өндөр эрсдэлтэй картын тоо.</span></div>
+        <div class="row" style="font-size:1.15cqi;"><span class="i">2</span><span>Мөр бол «байгууллага + чиглэл», багана бол хууль: шар нь төсөл, ногоон нь хүчин төгөлдөр хууль.</span></div>
+        <div class="row" style="font-size:1.15cqi;"><span class="i">3</span><span>Нүдэнд заалтын дугаар. Мөрөнд 2+ хууль байвал «Давхардал» шошго гарна.</span></div>
+        <div class="row" style="font-size:1.15cqi;"><span class="i">4</span><span>Хүснэгт зөвхөн давхардлыг харуулна. Дам нөлөөлөл картаар гарна.</span></div>
+      </div>
+    </div>
+    <p class="src">Байрлал: «Төсөл шалгах» → «Чиг үүргийн граф (KG Insights)» хавтас. Дэлгэцийн зураг: Демо горим, <code>localhost:8080</code>, 2026-12-17; аппын өнгө энэ танилцуулгын диаграмаас ялгаатай. Код: <code>static/app.js</code> <code>kgRenderOverview</code>, <code>kgRenderMatrix</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 9. Дэлгэц 2 ============ -->
+<section class="slide" id="s9">
+  <div class="pad">
+    <div class="kicker"><span class="n">7</span>Үр дүнг унших</div>
+    <h2>Карт бүр: диаграм, тайлбар, ишлэл, зөвлөмж</h2>
+    <div class="body">
+      <div class="split" style="grid-template-columns: 1.55fr 1fr; align-items:center;">
+        <img class="shot" src="assets/kg-card-collision.png" alt="Чиг үүргийн давхардлын карт">
+        <div class="callouts">
+          <div class="row"><span class="i">1</span><span>Шошго: эрсдэлийн түвшин ба илрүүлэлтийн төрөл. Карт өндөр эрсдэлээс эхлэн эрэмбэлэгдэнэ.</span></div>
+          <div class="row"><span class="i">2</span><span>Диаграм: суман дээр заалтын дугаар. Аппад шар хайрцаг төсөл, ногоон хууль, хар хөх тойрог байгууллага.</span></div>
+          <div class="row"><span class="i">3</span><span>«Энэ юу гэсэн үг вэ?»: дүгнэлтийг энгийн хэлээр тайлбарлана.</span></div>
+          <div class="row"><span class="i">4</span><span>Заалтын харьцуулалт: төслийн заалт зүүн талд, хүчин төгөлдөр хуулийн заалт баруун талд.</span></div>
+          <div class="row"><span class="i">5</span><span>Зөвлөмж, legalinfo.mn-ийн эх сурвалж, «Техникийн дэлгэрэнгүй» дэх графын зам.</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="src">Дэлгэцийн зураг: Демо горим, эхний карт, 2026-12-17. Код: <code>static/app.js</code> <code>kgRenderCard</code>, <code>kgExplanation</code>, <code>kgRenderCompare</code>, <code>kgTechPath</code>.</p>
+  </div>
+</section>
+
+<!-- ============ 10. Жишээ ============ -->
+<section class="slide" id="s10">
+  <div class="pad">
+    <div class="kicker"><span class="n">8</span>Жишээ</div>
+    <h2>Демо төслийн хоёр дүгнэлт</h2>
+    <div class="body">
+      <div class="grid2" style="align-items:stretch;">
+        <div class="card">
+          <div style="display:flex; gap:.6cqi; margin-bottom:.6cqi;"><span class="tag gap">Өндөр эрсдэл</span><span class="tag">Чиг үүргийн давхардал</span></div>
+          <h3>Байгаль орчин, уур амьсгалын өөрчлөлтийн яам · «Байгаль орчин, экологи»</h3>
+          <div class="quote draft"><span class="lbl">Төсөл 4.1</span>Яам ногоон хөрөнгө оруулалттай төслийн байгаль орчинд нөлөөлөх байдлын үнэлгээг хянах, дүгнэлт гаргах чиг үүргийг хэрэгжүүлнэ.</div>
+          <div class="quote"><span class="lbl">Байгаль орчныг хамгаалах тухай хууль 15.1</span>Байгаль орчны асуудал эрхэлсэн төв байгууллага улсын хяналт хэрэгжүүлэх бүрэн эрхтэй.</div>
+          <div class="quote"><span class="lbl">Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль 5.1</span>Мөн байгууллага нарийвчилсан үнэлгээг хянаж, дүгнэлт гаргана.</div>
+          <p style="margin-top:.8cqi; font-size:1.2cqi;"><b>Яагаад өндөр:</b> хоёр хүчин төгөлдөр хууль давхцсан. <b>Зөвлөмж:</b> ХТтХ-ийн 29, 30 дугаар зүйлд нийцүүлэн чиг үүргийг зааглах, эсхүл дагалдах хуулийн төслөөр уялдуулах.</p>
+        </div>
+        <div class="card">
+          <div style="display:flex; gap:.6cqi; margin-bottom:.6cqi;"><span class="tag gap">Өндөр эрсдэл</span><span class="tag">Дам нөлөөлөл</span></div>
+          <h3>Зангилаа: Зөвшөөрөл, мэдэгдлийн тухай хууль</h3>
+          <div class="quote draft"><span class="lbl">Төсөл 5.2 · өөрчилсөн / зөрчилтэй</span>Эрх бүхий байгууллага тусгай зөвшөөрлийн өргөдлийг ажлын 5 өдрийн дотор шийдвэрлэнэ.</div>
+          <div class="quote"><span class="lbl">Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль 10.3 · иш татсан</span>Тусгай зөвшөөрлийг Зөвшөөрөл, мэдэгдлийн тухай хуульд заасан журмаар олгоно.</div>
+          <div class="quote"><span class="lbl">Байгаль орчныг хамгаалах тухай хууль 31.2 · иш татсан</span>Байгалийн баялаг ашиглах зөвшөөрлийг мөн хуульд заасан хугацаа, журмаар олгоно.</div>
+          <p style="margin-top:.8cqi; font-size:1.2cqi;"><b>Яагаад өндөр:</b> төсөл зангилааг өөрчилж, хоёр хууль түүнийг иш татдаг. <b>Зөвлөмж:</b> ХТтХ-ийн 16.3, 29 дүгээр зүйлийн дагуу дагалдах хуулийн уялдааг хамт шалгах.</p>
+        </div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>GET /api/v1/demo</code> (<code>main.py</code>, <code>demo_kg_insights</code>); ишлэлийг товчилсон. Демогийн гурав дахь карт (дунд эрсдэл): «Тусгай зөвшөөрөл, мэдэгдэл» чиглэлд Зөвшөөрөл, мэдэгдлийн тухай хуулийн 6.2-той давхцал. Демо дүнг урьдчилан бэлтгэсэн (13-р слайд). ХТтХ-ийн зүйлийг кодын зөвлөмжийн текстээс авав.</p>
+  </div>
+</section>
+
+<!-- ============ 11. Хязгаарлалт ============ -->
+<section class="slide" id="s11">
+  <div class="pad">
+    <div class="kicker"><span class="n">9</span>Хязгаарлалт ба хүний хяналт</div>
+    <h2>Систем санал болгоно, хуульч шийднэ</h2>
+    <div class="body">
+      <div class="verdict" style="font-size:1.45cqi;">«Анхааруулга: Энэхүү дүгнэлт нь урьдчилсан шинжилгээний лавлагаа бөгөөд албан ёсны хууль зүйн дүгнэлтийг орлохгүй; хуулийн шинжээч заавал хянаж баталгаажуулна.» <span style="opacity:.75; font-size:.8em;">Карт бүрийн <code style="color:inherit">disclaimer</code> талбар.</span></div>
+      <div class="grid2" style="gap:1cqi 1.4cqi;">
+        <div class="row risk"><span class="i">!</span><span><b>Байгууллагыг нэрсийн жагсаалтаар таньдаг:</b> 35 байгууллага, 90 хувилбар нэр. Жагсаалтад ороогүй нэр, шинэ бүтцийн нэрийг танихгүй.</span></div>
+        <div class="row risk"><span class="i">!</span><span><b>Чиглэлийг түлхүүр үгээр оноодог:</b> 9 бүлэг. «ой», «зам», «усны» мэт богино үг өөр утгатай үгийн хэсэгт таарч, буруу чиглэл өгч болно.</span></div>
+        <div class="row risk"><span class="i">!</span><span><b>Иш татлагыг «… тухай хууль» хэлбэрээр хайдаг:</b> «Эрүүгийн хууль» мэт «тухай»-гүй нэр, товчилсон нэрийг алдаж болно.</span></div>
+        <div class="row risk"><span class="i">!</span><span><b>Түвшинг тоон босгоор тогтоодог</b> (0.22, 0.25): заалтын утгын нарийн ялгааг ойлгохгүй.</span></div>
+      </div>
+      <div class="row"><span class="i">i</span><span><b>Хэлний загварын нэмэлт алхам</b> кодонд бий (<code>analyze_with_optional_llm</code>). Одоогийн API зөвхөн дүрэмд суурилсан <code>analyze()</code>-г дууддаг.</span></div>
+    </div>
+    <p class="src">Эх сурвалж: <code>ai/gap_detector.py</code> <code>PRELIMINARY_DISCLAIMER_MN</code>; <code>ai/kg_analyzer.py</code> <code>MONGOLIAN_STATE_ORGANS</code>, <code>DOMAIN_KEYWORDS</code>, <code>_extract_law_references</code>; <code>mn_legal_overlap_mvp.py</code> <code>LAW_REF_RE</code>; <code>main.py</code> 774, 1889-р мөр.</p>
+  </div>
+</section>
+
+<!-- ============ 12. Техникийн хавсралт 1 ============ -->
+<section class="slide" id="s12">
+  <div class="pad">
+    <div class="kicker"><span class="n">A</span>Техникийн хавсралт · 1</div>
+    <h2>Өгөгдлийн бүтэц ба API</h2>
+    <div class="body">
+      <div class="grid2" style="grid-template-columns: 1.15fr 1fr; align-items:start;">
+        <div class="card" style="padding:1.1cqi 1.3cqi;">
+          <h3><code>KGOverlapInsight</code> (<code>kg_insights[]</code>)</h3>
+          <table class="fields">
+            <tr><td>insight_type</td><td>MANDATE_COLLISION эсвэл CASCADE_IMPACT</td></tr>
+            <tr><td>severity</td><td>HIGH эсвэл MEDIUM</td></tr>
+            <tr><td>agency_name</td><td>каноник байгууллага; дам нөлөөлөлд «Холбогдох төрийн байгууллага / Хууль хоорондын уялдаа»</td></tr>
+            <tr><td>domain_label</td><td>чиглэл (9 бүлгийн нэг эсвэл нөөц утга)</td></tr>
+            <tr><td>involved_laws</td><td>төсөл эхэнд, дараа нь хуулиуд</td></tr>
+            <tr><td>path_description</td><td>графын зам, «|» эсвэл «;»-аар тусгаарлана</td></tr>
+            <tr><td>recommendation</td><td>ХТтХ-ийн зүйл заасан зөвлөмж</td></tr>
+            <tr><td>source_urls, source_url</td><td>legalinfo.mn холбоос</td></tr>
+            <tr><td>verbatim_source_text</td><td>«[Хууль код]: текст», «|»-аар</td></tr>
+            <tr><td>disclaimer</td><td>урьдчилсан дүгнэлтийн анхааруулга</td></tr>
+            <tr><td>graph.nodes[]</td><td>id, label, kind</td></tr>
+            <tr><td>graph.edges[]</td><td>source, target, relation, provision_code</td></tr>
+          </table>
+        </div>
+        <div class="rows">
+          <div class="card" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>API</h3>
+            <code>POST /api/v1/drafts/audit/text</code>, <code>/docx</code>, <code>/pdf</code> ба <code>POST /api/v1/jobs/audit</code> (Celery worker) хариундаа <code>kg_insights</code>, <code>summary.kg_insights_count</code> буцаана. <code>GET /api/v1/demo</code> бэлэн жишээ өгнө. <code>/api/v1/audits/{id}/compare-models</code> загвар бүрт KG-г дахин тооцно.
+          </div>
+          <div class="card" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>Файл</h3>
+            <code>ai/kg_analyzer.py</code>: таних, шинжлэх дүрэм<br>
+            <code>main.py</code>, <code>workers/tasks.py</code>: дуудлага<br>
+            <code>db/postgres_store.py</code>: <code>list_kg_graph_for_active_acts</code><br>
+            <code>mn_legal_overlap_mvp.py</code>: <code>KGEntity</code>, <code>KGEdge</code>, <code>LAW_REF_RE</code><br>
+            <code>static/app.js</code>: <code>renderKgInsights</code>
+          </div>
+          <div class="card soft" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>Хуучин тайлан</h3><code>graph</code> талбаргүй тайланд UI <code>path_description</code>-аас графыг сэргээнэ (<code>kgGraphFromPath</code>).
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>ai/kg_analyzer.py</code> 580–620-р мөр (<code>to_dict</code>); <code>main.py</code> 774, 840, 1889-р мөр; <code>workers/tasks.py</code> 676, 729-р мөр.</p>
+  </div>
+</section>
+
+<!-- ============ 13. Техникийн хавсралт 2 ============ -->
+<section class="slide" id="s13">
+  <div class="pad">
+    <div class="kicker"><span class="n">B</span>Техникийн хавсралт · 2</div>
+    <h2>Корпусын ачаалал, параметр, баталгаажуулалт</h2>
+    <div class="body">
+      <div class="grid2" style="align-items:start;">
+        <div class="rows">
+          <div class="card" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>Идэвхтэй граф (<code>active_graph</code>)</h3>
+            <code>list_kg_graph_for_active_acts()</code> <code>status = 'active'</code>, <code>is_draft = false</code> хуулиудыг <code>kg_entities</code>, <code>kg_edges</code>, KG холбоостой заалт, тодорхойлолтын хамт ачаална. Хоосон эсвэл алдаатай бол <code>list_acts()</code>-ийн төсөл бус хуулиар орлуулна.
+          </div>
+          <table class="tbl tight" style="font-size:1.1cqi;">
+            <thead><tr><th>Параметр</th><th>Утга</th></tr></thead>
+            <tbody>
+              <tr><td>Давхардал бүртгэх босго</td><td>нийтлэг чиглэлгүй үед <code>lex &lt; 0.25</code> бол алгасна</td></tr>
+              <tr><td>Өндөр эрсдэлийн босго</td><td><code>lex &gt;= 0.22</code>, эсвэл 2+ хууль, эсвэл нийтлэг үйлдэл</td></tr>
+              <tr><td>Гинжийн урт</td><td>≤ 4 хууль (зангилаа + 3)</td></tr>
+              <tr><td>Нэрийн үндэс</td><td>≥ 5 тэмдэгт (нэрээр холбох); ≥ 4 (иш татлага)</td></tr>
+              <tr><td>Чиглэлийн нөөц утга</td><td>«Ерөнхий төрийн удирдлага»</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="rows">
+          <div class="card" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>Демо дүнг кодоор шалгасан нь</h3>
+            Демогийн заалтуудаар <code>analyze()</code>-г локалд ажиллуулахад давхардлын карт (яам, «Байгаль орчин, экологи», 3 хууль, HIGH) демотой яг таарсан. Дам нөлөөллийн карт өөр гарсан: зангилаа нь Байгаль орчныг хамгаалах тухай хууль, HIGH. Зөвшөөрлийн 6.2 заалтаас систем Засгийн газрыг олсон тул «Тусгай зөвшөөрөл» давхардал үүсээгүй.
+          </div>
+          <div class="card risk" style="padding:1.1cqi 1.3cqi; font-size:1.15cqi;">
+            <h3>Ажиглалт</h3>
+            <code>HUB_LAW_HINTS</code>-ийн «зөвшөөрөл, мэдэгдлийн тухай хууль» таслалтай байсан тул <code>normalize_term</code>-ээр цэвэрлэсэн нэртэй таардаггүй байв. 2026-12-17-нд санамжуудыг мөн <code>normalize_term</code>-ээр хувиргадаг болгож зассан (<code>_HUB_LAW_HINTS_NORM</code>, tests/test_kg_hub_hints.py).
+          </div>
+        </div>
+      </div>
+    </div>
+    <p class="src">Эх сурвалж: <code>db/postgres_store.py</code> 1336-р мөр; <code>main.py</code> 763–773-р мөр; <code>ai/kg_analyzer.py</code> 464–472, 1226, 1263, 1345, 1355, 1408, 1429-р мөр; <code>mn_legal_overlap_mvp.py</code> <code>normalize_term</code>. Локал туршилт 2026-12-17, LLM дуудаагүй.</p>
+  </div>
+</section>
+
+<div class="nav" id="nav"></div>
+
+<script>
+(() => {
+  const slides = [...document.querySelectorAll('.slide')];
+  const nav = document.getElementById('nav');
+  let i = 0;
+  function show(n) {
+    i = Math.max(0, Math.min(slides.length - 1, n));
+    slides.forEach((s, k) => s.classList.toggle('active', k === i));
+    nav.textContent = (i + 1) + ' / ' + slides.length;
+    if (location.hash !== '#' + (i + 1)) history.replaceState(null, '', '#' + (i + 1));
+  }
+  window.showSlide = show;
+  document.addEventListener('keydown', (e) => {
+    if (['ArrowRight', 'ArrowDown', 'PageDown', ' '].includes(e.key)) { e.preventDefault(); show(i + 1); }
+    else if (['ArrowLeft', 'ArrowUp', 'PageUp'].includes(e.key)) { e.preventDefault(); show(i - 1); }
+    else if (e.key === 'Home') show(0);
+    else if (e.key === 'End') show(slides.length - 1);
+  });
+  const h = parseInt((location.hash || '').slice(1), 10);
+  show(Number.isFinite(h) ? h - 1 : 0);
+})();
+</script>
+</body>
+</html>
