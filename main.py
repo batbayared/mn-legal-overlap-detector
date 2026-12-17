@@ -2250,8 +2250,136 @@ async def demo_audit() -> dict[str, Any]:
             "notes": "УИХ-аар хэлэлцэх хуулийн төсөл горим.",
         },
     }
+    demo_draft_title = "Демо хуулийн төсөл: Ногоон хөрөнгө оруулалт ба байгаль орчны зөвшөөрлийн тухай"
+    env_law = "Байгаль орчныг хамгаалах тухай хууль"
+    eia_law = "Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль"
+    permit_law = "Зөвшөөрөл, мэдэгдлийн тухай хууль"
+    env_url = "https://legalinfo.mn/mn/detail?lawId=8935"
+    eia_url = "https://legalinfo.mn/mn/detail?lawId=8665"
+    permit_url = "https://legalinfo.mn/mn/detail?lawId=16530780109311"
+    ministry = "Байгаль орчин, уур амьсгалын өөрчлөлтийн яам"
+    demo_kg_insights: list[dict[str, Any]] = [
+        {
+            "insight_type": "MANDATE_COLLISION",
+            "severity": "HIGH",
+            "agency_name": ministry,
+            "domain_label": "Байгаль орчин, экологи",
+            "involved_laws": [demo_draft_title, env_law, eia_law],
+            "path_description": (
+                f"«{demo_draft_title}» (4.1) --[ASSIGNS_MANDATE_TO (Байгаль орчин, экологи)]--> ({ministry}) | "
+                f"({ministry}) <--[ASSIGNS_MANDATE_TO (Байгаль орчин, экологи)]-- «{env_law}» (15.1) | "
+                f"({ministry}) <--[ASSIGNS_MANDATE_TO (Байгаль орчин, экологи)]-- «{eia_law}» (5.1)"
+            ),
+            "recommendation": (
+                f"«{ministry}»-ын «Байгаль орчин, экологи» чиглэлийн бүрэн эрхийг хүчин төгөлдөр "
+                f"{env_law}, {eia_law}-тай давхардуулахгүйн тулд Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар "
+                "зүйлд нийцүүлэн чиг үүргийг зааглах, эсхүл дагалдах хуулийн төслөөр бүрэн эрхийг уялдуулах."
+            ),
+            "source_urls": [env_url, eia_url],
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "verbatim_source_text": (
+                f"[Төсөл 4.1]: 4.1. {ministry} нь ногоон хөрөнгө оруулалттай төслийн байгаль орчинд нөлөөлөх "
+                "байдлын үнэлгээг хянах, дүгнэлт гаргах чиг үүргийг хэрэгжүүлнэ. | "
+                f"[{env_law} 15.1]: 15.1. Байгаль орчны асуудал эрхэлсэн төрийн захиргааны төв байгууллага нь "
+                "байгаль орчныг хамгаалах, байгалийн баялгийг зохистой ашиглах, улсын хяналт хэрэгжүүлэх бүрэн эрхтэй. | "
+                f"[{eia_law} 5.1]: 5.1. Байгаль орчны асуудал эрхэлсэн төрийн захиргааны төв байгууллага нь "
+                "байгаль орчинд нөлөөлөх байдлын нарийвчилсан үнэлгээг хянаж, дүгнэлт гаргана."
+            ),
+            "source_url": env_url,
+            "graph": {
+                "nodes": [
+                    {"id": "n0", "label": demo_draft_title, "kind": "draft"},
+                    {"id": "n1", "label": ministry, "kind": "agency"},
+                    {"id": "n2", "label": env_law, "kind": "active"},
+                    {"id": "n3", "label": eia_law, "kind": "active"},
+                ],
+                "edges": [
+                    {"source": "n0", "target": "n1", "relation": "ASSIGNS_MANDATE_TO", "provision_code": "4.1"},
+                    {"source": "n2", "target": "n1", "relation": "ASSIGNS_MANDATE_TO", "provision_code": "15.1"},
+                    {"source": "n3", "target": "n1", "relation": "ASSIGNS_MANDATE_TO", "provision_code": "5.1"},
+                ],
+            },
+        },
+        {
+            "insight_type": "MANDATE_COLLISION",
+            "severity": "MEDIUM",
+            "agency_name": ministry,
+            "domain_label": "Тусгай зөвшөөрөл, мэдэгдэл",
+            "involved_laws": [demo_draft_title, permit_law],
+            "path_description": (
+                f"«{demo_draft_title}» (5.1) --[ASSIGNS_MANDATE_TO (Тусгай зөвшөөрөл, мэдэгдэл)]--> ({ministry}) | "
+                f"({ministry}) <--[ASSIGNS_MANDATE_TO (Тусгай зөвшөөрөл, мэдэгдэл)]-- «{permit_law}» (6.2)"
+            ),
+            "recommendation": (
+                f"«{ministry}»-ын «Тусгай зөвшөөрөл, мэдэгдэл» чиглэлийн бүрэн эрхийг хүчин төгөлдөр "
+                f"{permit_law}-тай давхардуулахгүйн тулд Хууль тогтоомжийн тухай хуулийн 29, 30 дугаар зүйлд "
+                "нийцүүлэн чиг үүргийг зааглах, эсхүл дагалдах хуулийн төслөөр бүрэн эрхийг уялдуулах."
+            ),
+            "source_urls": [permit_url],
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "verbatim_source_text": (
+                f"[Төсөл 5.1]: 5.1. {ministry} ногоон хөрөнгө оруулалттай уул уурхайн төсөлд байгаль орчны "
+                "тусгай зөвшөөрөл олгох, сунгах, түдгэлзүүлэх шийдвэр гаргана. | "
+                f"[{permit_law} 6.2]: 6.2. Зөвшөөрлийг энэ хуулийн хавсралтад заасан эрх бүхий байгууллага "
+                "олгох бөгөөд зөвшөөрөл олгох, сунгах, түдгэлзүүлэх журмыг Засгийн газар батална."
+            ),
+            "source_url": permit_url,
+            "graph": {
+                "nodes": [
+                    {"id": "n0", "label": demo_draft_title, "kind": "draft"},
+                    {"id": "n1", "label": ministry, "kind": "agency"},
+                    {"id": "n2", "label": permit_law, "kind": "active"},
+                ],
+                "edges": [
+                    {"source": "n0", "target": "n1", "relation": "ASSIGNS_MANDATE_TO", "provision_code": "5.1"},
+                    {"source": "n2", "target": "n1", "relation": "ASSIGNS_MANDATE_TO", "provision_code": "6.2"},
+                ],
+            },
+        },
+        {
+            "insight_type": "CASCADE_IMPACT",
+            "severity": "HIGH",
+            "agency_name": "Холбогдох төрийн байгууллага / Хууль хоорондын уялдаа",
+            "domain_label": "Тусгай зөвшөөрөл, мэдэгдэл",
+            "involved_laws": [demo_draft_title, permit_law, eia_law, env_law],
+            "path_description": (
+                f"«{demo_draft_title}» --[ALTERS_OR_CONTRADICTS]--> «{permit_law}» <--[REFERENCES_LAW]-- «{eia_law}» ; "
+                f"«{demo_draft_title}» --[ALTERS_OR_CONTRADICTS]--> «{permit_law}» <--[REFERENCES_LAW]-- «{env_law}»"
+            ),
+            "recommendation": (
+                f"Төсөл нь суурь/зангилаа хууль болох «{permit_law}»-д нөлөөлж байгаа тул түүнээс иш татан "
+                f"хамаардаг {eia_law}, {env_law} зэрэг хуульд олон шатлалт дам нөлөөлөл үүсэх эрсдэлтэй. "
+                "Хууль тогтоомжийн тухай хуулийн 16.3, 29 дүгээр зүйлийн дагуу дагалдах хуулийн уялдааг хамт "
+                "шалгаж шийдвэрлэх."
+            ),
+            "source_urls": [permit_url, eia_url, env_url],
+            "disclaimer": PRELIMINARY_DISCLAIMER_MN,
+            "verbatim_source_text": (
+                "[Төсөл 5.2]: 5.2. Эрх бүхий байгууллага тусгай зөвшөөрөл хүссэн өргөдлийг хүлээн авснаас хойш "
+                "ажлын 5 өдрийн дотор шийдвэрлэж хариу өгнө. | "
+                f"[{eia_law} 10.3]: 10.3. Байгаль орчинд нөлөөлөх байдлын үнэлгээний дүгнэлтийг үндэслэн "
+                f"тусгай зөвшөөрлийг {permit_law}-д заасан журмын дагуу олгоно. | "
+                f"[{env_law} 31.2]: 31.2. Байгалийн баялаг ашиглах зөвшөөрлийг {permit_law}-д заасан хугацаа, "
+                "журмаар олгоно."
+            ),
+            "source_url": permit_url,
+            "graph": {
+                "nodes": [
+                    {"id": "n0", "label": demo_draft_title, "kind": "draft"},
+                    {"id": "n1", "label": permit_law, "kind": "hub"},
+                    {"id": "n2", "label": eia_law, "kind": "downstream"},
+                    {"id": "n3", "label": env_law, "kind": "downstream"},
+                ],
+                "edges": [
+                    {"source": "n0", "target": "n1", "relation": "ALTERS_OR_CONTRADICTS", "provision_code": "5.2"},
+                    {"source": "n2", "target": "n1", "relation": "REFERENCES_LAW", "provision_code": "10.3"},
+                    {"source": "n3", "target": "n1", "relation": "REFERENCES_LAW", "provision_code": "31.2"},
+                ],
+            },
+        },
+    ]
     return {
-        "draft_title": "Демо хуулийн төсөл: Ногоон хөрөнгө оруулалт ба байгаль орчны зөвшөөрлийн тухай",
+        "draft_title": demo_draft_title,
         "document_type": "law_draft",
         "filename": "demo_draft.docx",
         "threshold": 0.62,
@@ -2273,7 +2401,7 @@ async def demo_audit() -> dict[str, Any]:
             "broken_citation": 0,
             "internal_conflict": 0,
             "gaps_detected": len(demo_gaps),
-            "kg_insights_count": 0,
+            "kg_insights_count": len(demo_kg_insights),
             "zzs_proposals_count": 0,
             "methodology_matrix_score": demo_methodology["matrix_score_pct"],
             "unsanctioned_prohibitions": 1,
@@ -2281,7 +2409,7 @@ async def demo_audit() -> dict[str, Any]:
         },
         "findings": findings,
         "gaps": demo_gaps,
-        "kg_insights": [],
+        "kg_insights": demo_kg_insights,
         "zzs_proposals": [],
         "methodology_analysis": demo_methodology,
     }

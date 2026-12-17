@@ -243,6 +243,21 @@ def test_kg_analyzer_detects_mandate_collisions_across_agencies_and_ignores_unre
         _assert_mandatory_audit_metadata(col)
         assert "ASSIGNS_MANDATE_TO" in col.path_description
 
+        # Structured graph: draft -> agency <- active laws, all with provision codes
+        graph = col.to_dict()["graph"]
+        kinds = {n["id"]: n["kind"] for n in graph["nodes"]}
+        labels = {n["id"]: n["label"] for n in graph["nodes"]}
+        assert list(kinds.values()).count("draft") == 1
+        assert list(kinds.values()).count("agency") == 1
+        assert list(kinds.values()).count("active") == len(col.involved_laws) - 1
+        agency_id = next(i for i, k in kinds.items() if k == "agency")
+        assert labels[agency_id] == col.agency_name
+        assert len(graph["edges"]) == len(col.involved_laws)
+        for edge in graph["edges"]:
+            assert edge["target"] == agency_id
+            assert edge["relation"] == "ASSIGNS_MANDATE_TO"
+            assert edge["provision_code"]
+
 
 def test_kg_analyzer_detects_two_hop_and_three_hop_cascade_impacts():
     parser = MongolianLegalParser()
@@ -338,6 +353,26 @@ def test_kg_analyzer_detects_two_hop_and_three_hop_cascade_impacts():
     assert "Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль" in env_cascade.involved_laws
     assert "Ойн тухай хууль" in env_cascade.involved_laws
     _assert_mandatory_audit_metadata(env_cascade)
+
+    # Structured graph: draft -> hub, downstream laws point at the law they reference
+    graph = permit_cascade.to_dict()["graph"]
+    by_label = {n["label"]: n for n in graph["nodes"]}
+    assert len(by_label) == len(graph["nodes"])  # deduped by title
+    draft_id = by_label["Хөрөнгө оруулалтын зөвшөөрлийн тухай хуулийн төсөл"]["id"]
+    hub_id = by_label["Зөвшөөрөл, мэдэгдлийн тухай хууль"]["id"]
+    eia_id = by_label["Байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль"]["id"]
+    forest_id = by_label["Ойн тухай хууль"]["id"]
+    assert by_label["Зөвшөөрөл, мэдэгдлийн тухай хууль"]["kind"] == "hub"
+    edges = {(e["source"], e["target"]): e for e in graph["edges"]}
+    assert edges[(draft_id, hub_id)]["relation"] == "ALTERS_OR_CONTRADICTS"
+    assert edges[(eia_id, hub_id)] == {
+        "source": eia_id,
+        "target": hub_id,
+        "relation": "REFERENCES_LAW",
+        "provision_code": "7.1",
+    }
+    assert edges[(forest_id, eia_id)]["provision_code"] == "12.1"
+    assert len(graph["edges"]) == len(edges)  # no duplicate edges from cumulative BFS chains
 
 
 # ---------------------------------------------------------------------------

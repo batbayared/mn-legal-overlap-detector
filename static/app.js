@@ -417,6 +417,7 @@
       btn.classList.add("active");
       const panel = document.getElementById(`subtab-${target}`);
       if (panel) panel.classList.add("active");
+      if (target === "kg") kgRerenderIfBucketChanged();
     });
   });
 
@@ -1082,58 +1083,742 @@
       .join("");
   }
 
+  // ---------------------------------------------------------------------------
+  // KG Insights (Чиг үүргийн граф): overview, Agency × Law matrix, cards with SVG
+  // ---------------------------------------------------------------------------
+  const KG_RELATION_LABELS = {
+    ASSIGNS_MANDATE_TO: "чиг үүрэг олгосон",
+    MANDATE: "чиг үүрэг олгосон",
+    HAS_MANDATE: "чиг үүрэгтэй",
+    ASSIGNED_TO: "хариуцуулсан",
+    REFERENCES_LAW: "иш татсан",
+    REFERENCES: "иш татсан",
+    REQUIRES: "шаардсан",
+    AMENDS: "нэмэлт, өөрчлөлт оруулсан",
+    DEPENDS_ON: "хамааралтай",
+    ALTERS_OR_CONTRADICTS: "өөрчилсөн / зөрчилтэй",
+  };
+  const KG_SEVERITY_LABELS = { HIGH: "Өндөр эрсдэл", MEDIUM: "Дунд эрсдэл", LOW: "Бага эрсдэл" };
+  const KG_SEVERITY_ORDER = { HIGH: 0, MEDIUM: 1, LOW: 2 };
+  const KG_TYPE_LABELS = { MANDATE_COLLISION: "Чиг үүргийн давхардал", CASCADE_IMPACT: "Дам нөлөөлөл" };
+  const KG_SVG = {
+    boxW: 200,
+    boxH: 66,
+    agencyR: 76,
+    colGap: 190,
+    rowGap: 26,
+    pad: 18,
+    lawChars: 24,
+    agencyChars: 19,
+    maxLines: 3,
+    lineH: 16,
+  };
+  const KG_PATH_TOKEN_RE =
+    /«([^»]+)»(?:\s*\(([^()]*)\))?|<--\[([A-Za-z_]+)[^\]]*\]--|--\[([A-Za-z_]+)[^\]]*\]-->|\(([^()]+)\)/g;
+  let kgSvgSeq = 0;
+
+  function kgRelationLabel(rel) {
+    const code = String(rel || "");
+    return KG_RELATION_LABELS[code.toUpperCase()] || code;
+  }
+
+  function kgNormKey(s) {
+    return String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  function kgSeverity(k) {
+    const s = String((k && k.severity) || "MEDIUM").toUpperCase();
+    return KG_SEVERITY_LABELS[s] ? s : "MEDIUM";
+  }
+
+  function kgCodeOrEmpty(code) {
+    const c = String(code || "").trim();
+    return /\d/.test(c) ? c : "";
+  }
+
+  /** Normalized {nodes, edges} from the API `graph` field, or derived from path_description for old reports. */
+  function kgGraphFor(k) {
+    const g = k && k.graph;
+    if (g && Array.isArray(g.nodes) && g.nodes.length && Array.isArray(g.edges)) {
+      const nodes = g.nodes.map((n) => ({
+        id: String(n.id),
+        label: String(n.label || ""),
+        kind: String(n.kind || "active"),
+      }));
+      const ids = new Set(nodes.map((n) => n.id));
+      const edges = g.edges
+        .filter((e) => ids.has(String(e.source)) && ids.has(String(e.target)))
+        .map((e) => ({
+          source: String(e.source),
+          target: String(e.target),
+          relation: String(e.relation || ""),
+          provision_code: kgCodeOrEmpty(e.provision_code),
+        }));
+      if (edges.length) return { nodes, edges };
+    }
+    return kgGraphFromPath(k);
+  }
+
+  function kgGraphFromPath(k) {
+    const path = String((k && k.path_description) || "");
+    if (!path) return null;
+    const isCascade = k.insight_type === "CASCADE_IMPACT";
+    const nodes = [];
+    const byKey = new Map();
+    const edges = [];
+    const edgeKeys = new Set();
+    const addNode = (label, isAgency) => {
+      const key = (isAgency ? "agency:" : "law:") + kgNormKey(label);
+      if (byKey.has(key)) return byKey.get(key);
+      const id = "p" + nodes.length;
+      nodes.push({ id, label, kind: isAgency ? "agency" : "active" });
+      byKey.set(key, id);
+      return id;
+    };
+
+    path.split(/\s+[|;]\s+/).forEach((seg) => {
+      const toks = [];
+      let m;
+      KG_PATH_TOKEN_RE.lastIndex = 0;
+      while ((m = KG_PATH_TOKEN_RE.exec(seg))) {
+        if (m[1] !== undefined) toks.push({ t: "node", id: addNode(m[1].trim(), false), code: kgCodeOrEmpty(m[2]) });
+        else if (m[3] !== undefined) toks.push({ t: "arrow", dir: "back", rel: m[3] });
+        else if (m[4] !== undefined) toks.push({ t: "arrow", dir: "fwd", rel: m[4] });
+        else if (m[5] !== undefined) toks.push({ t: "node", id: addNode(m[5].trim(), true), code: "" });
+      }
+      for (let i = 1; i + 1 < toks.length; i += 2) {
+        const a = toks[i - 1];
+        const arrow = toks[i];
+        const b = toks[i + 1];
+        if (a.t !== "node" || arrow.t !== "arrow" || b.t !== "node") return;
+        const src = arrow.dir === "fwd" ? a : b;
+        const tgt = arrow.dir === "fwd" ? b : a;
+        const key = `${src.id}>${tgt.id}>${arrow.rel}`;
+        if (src.id === tgt.id || edgeKeys.has(key)) continue;
+        edgeKeys.add(key);
+        edges.push({ source: src.id, target: tgt.id, relation: arrow.rel, provision_code: src.code || "" });
+      }
+    });
+    if (!edges.length) return null;
+
+    const laws = nodes.filter((n) => n.kind !== "agency");
+    const draftKey = kgNormKey(Array.isArray(k.involved_laws) ? k.involved_laws[0] : "");
+    const draft = laws.find((n) => kgNormKey(n.label) === draftKey) || laws[0];
+    if (draft) draft.kind = "draft";
+    if (isCascade) {
+      nodes.forEach((n) => {
+        if (n.kind === "active") n.kind = "downstream";
+      });
+      if (draft) {
+        edges.forEach((e) => {
+          const hub = e.source === draft.id ? nodes.find((n) => n.id === e.target) : null;
+          if (hub && hub.kind !== "draft" && hub.kind !== "agency") hub.kind = "hub";
+        });
+      }
+    }
+    return { nodes, edges };
+  }
+
+  function kgWrapLabel(label, maxChars, maxLines) {
+    const words = String(label || "").replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+    const lines = [];
+    let cur = "";
+    words.forEach((word) => {
+      let w = word;
+      while (w.length > maxChars) {
+        if (cur) {
+          lines.push(cur);
+          cur = "";
+        }
+        lines.push(w.slice(0, maxChars - 1) + "-");
+        w = w.slice(maxChars - 1);
+      }
+      const cand = cur ? `${cur} ${w}` : w;
+      if (cand.length <= maxChars) {
+        cur = cand;
+      } else {
+        lines.push(cur);
+        cur = w;
+      }
+    });
+    if (cur) lines.push(cur);
+    if (lines.length <= maxLines) return lines;
+    const kept = lines.slice(0, maxLines);
+    const last = kept[maxLines - 1].slice(0, maxChars - 1).replace(/[\s,.;:-]+$/, "");
+    kept[maxLines - 1] = `${last}…`;
+    return kept;
+  }
+
+  function kgSvgText(lines, cx, cy, cls) {
+    const startY = cy - ((lines.length - 1) * KG_SVG.lineH) / 2;
+    return `<text class="${cls}" x="${cx}" y="${startY}" text-anchor="middle" dominant-baseline="central">${lines
+      .map((ln, i) => `<tspan x="${cx}" y="${(startY + i * KG_SVG.lineH).toFixed(1)}">${escapeHtml(ln)}</tspan>`)
+      .join("")}</text>`;
+  }
+
+  function kgLayout(graph, isCascade) {
+    const col = new Map();
+    const draft = graph.nodes.find((n) => n.kind === "draft") || graph.nodes[0];
+    if (!isCascade) {
+      graph.nodes.forEach((n) => col.set(n.id, n.kind === "draft" ? 0 : n.kind === "agency" ? 1 : 2));
+    } else {
+      const adj = new Map(graph.nodes.map((n) => [n.id, []]));
+      graph.edges.forEach((e) => {
+        adj.get(e.source).push(e.target);
+        adj.get(e.target).push(e.source);
+      });
+      col.set(draft.id, 0);
+      const queue = [draft.id];
+      while (queue.length) {
+        const cur = queue.shift();
+        adj.get(cur).forEach((nb) => {
+          if (!col.has(nb)) {
+            col.set(nb, col.get(cur) + 1);
+            queue.push(nb);
+          }
+        });
+      }
+      const maxCol = Math.max(0, ...col.values());
+      graph.nodes.forEach((n) => {
+        if (!col.has(n.id)) col.set(n.id, maxCol + 1);
+      });
+    }
+    const used = [...new Set(col.values())].sort((a, b) => a - b);
+    const columns = used.map(() => []);
+    graph.nodes.forEach((n) => columns[used.indexOf(col.get(n.id))].push(n));
+
+    const nodeH = (n) => (n.kind === "agency" ? KG_SVG.agencyR * 2 : KG_SVG.boxH);
+    const colHeights = columns.map(
+      (c) => c.reduce((sum, n) => sum + nodeH(n), 0) + Math.max(0, c.length - 1) * KG_SVG.rowGap
+    );
+    const height = Math.max(...colHeights) + KG_SVG.pad * 2;
+    const width = KG_SVG.pad * 2 + columns.length * KG_SVG.boxW + (columns.length - 1) * KG_SVG.colGap;
+    const pos = new Map();
+    columns.forEach((c, ci) => {
+      const cx = KG_SVG.pad + ci * (KG_SVG.boxW + KG_SVG.colGap) + KG_SVG.boxW / 2;
+      let y = (height - colHeights[ci]) / 2;
+      c.forEach((n) => {
+        const h = nodeH(n);
+        pos.set(n.id, { cx, cy: y + h / 2, col: ci, node: n });
+        y += h + KG_SVG.rowGap;
+      });
+    });
+    return { width, height, pos };
+  }
+
+  function kgAnchor(p, tx, ty) {
+    const dx = tx - p.cx;
+    const dy = ty - p.cy;
+    if (!dx && !dy) return { x: p.cx, y: p.cy };
+    if (p.node.kind === "agency") {
+      const len = Math.hypot(dx, dy);
+      return { x: p.cx + (dx / len) * KG_SVG.agencyR, y: p.cy + (dy / len) * KG_SVG.agencyR };
+    }
+    const sx = dx ? KG_SVG.boxW / 2 / Math.abs(dx) : Infinity;
+    const sy = dy ? KG_SVG.boxH / 2 / Math.abs(dy) : Infinity;
+    const s = Math.min(sx, sy);
+    return { x: p.cx + dx * s, y: p.cy + dy * s };
+  }
+
+  function kgEdgeLabelLines(edge, isCascade) {
+    const code = edge.provision_code ? `${edge.provision_code} заалт` : "";
+    if (!isCascade) return [code || kgRelationLabel(edge.relation)];
+    return code ? [kgRelationLabel(edge.relation), code] : [kgRelationLabel(edge.relation)];
+  }
+
+  // Vertical (narrow container) diagram: one column, elbow edges routed through a left gutter.
+  const KG_VSVG = {
+    width: 360,
+    pad: 10,
+    rowGap: 50,
+    lineH: 19,
+    boxPadY: 12,
+    minBoxH: 46,
+    maxChars: 28,
+    charW: 8.6,
+    laneGap: 12,
+    labelLineH: 17,
+    labelCharW: 8.4,
+    elbowLabelChars: 12,
+  };
+
+  function kgLayoutBucket() {
+    let el = document.getElementById("kg-container");
+    while (el && !el.clientWidth) el = el.parentElement;
+    const width = el ? el.clientWidth : window.innerWidth;
+    return width < 640 ? "vertical" : "horizontal";
+  }
+
+  function kgLabelBox(lines, x, cy, anchor) {
+    const lh = KG_VSVG.labelLineH;
+    const w = Math.max(...lines.map((l) => l.length)) * KG_VSVG.labelCharW + 10;
+    const h = lines.length * lh + 6;
+    const left = anchor === "end" ? x - w + 5 : x - 5;
+    return `<rect x="${left.toFixed(1)}" y="${(cy - h / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${h}" rx="5" class="kg-edge-label-bg" />
+      <text class="kg-edge-label" text-anchor="${anchor}" dominant-baseline="central">${lines
+        .map(
+          (ln, i) =>
+            `<tspan x="${x.toFixed(1)}" y="${(cy + (i - (lines.length - 1) / 2) * lh).toFixed(1)}">${escapeHtml(ln)}</tspan>`
+        )
+        .join("")}</text>`;
+  }
+
+  function kgRenderSvgVertical(k, graph, summary, uid) {
+    const V = KG_VSVG;
+    const isCascade = k.insight_type === "CASCADE_IMPACT";
+    const order = [...kgLayout(graph, isCascade).pos.values()].map((p) => p.node);
+    const idx = new Map(order.map((n, i) => [n.id, i]));
+    const edges = graph.edges.filter((e) => idx.has(e.source) && idx.has(e.target) && e.source !== e.target);
+    const lowerOf = (e) => Math.max(idx.get(e.source), idx.get(e.target));
+    const elbows = edges.filter((e) => Math.abs(idx.get(e.source) - idx.get(e.target)) !== 1).sort((a, b) => lowerOf(a) - lowerOf(b));
+    const elbowLabels = new Map(
+      elbows.map((e) => [
+        e,
+        kgEdgeLabelLines(e, isCascade).flatMap((ln) => kgWrapLabel(ln, V.elbowLabelChars, 2)),
+      ])
+    );
+    // Gutter holds only the lanes; elbow labels sit in the row gap right of their lane.
+    const boxX = elbows.length ? V.pad + elbows.length * V.laneGap + 4 : V.pad;
+    const boxW = V.width - V.pad - boxX;
+    const cx = boxX + boxW / 2;
+    const chars = Math.max(12, Math.min(V.maxChars, Math.floor((boxW - 18) / V.charW)));
+    // Direct-edge labels sit right of the centre arrow: wrap them to the space left of the viewBox edge.
+    const directChars = Math.max(8, Math.floor((V.width - V.pad - (cx + 14) - 10) / V.labelCharW));
+    const directLabels = new Map(
+      edges
+        .filter((e) => !elbows.includes(e))
+        .map((e) => [e, kgEdgeLabelLines(e, isCascade).flatMap((ln) => kgWrapLabel(ln, directChars, 2))])
+    );
+    const maxLabelLines = Math.max(1, ...[...directLabels.values(), ...elbowLabels.values()].map((l) => l.length));
+    const rowGap = Math.max(V.rowGap, maxLabelLines * V.labelLineH + 22);
+
+    const geo = new Map();
+    let y = V.pad;
+    order.forEach((n) => {
+      const lines = kgWrapLabel(n.label, chars, KG_SVG.maxLines);
+      const h = Math.max(V.minBoxH, lines.length * V.lineH + V.boxPadY * 2);
+      geo.set(n.id, { node: n, lines, top: y, h, cy: y + h / 2 });
+      y += h + rowGap;
+    });
+    const height = y - rowGap + V.pad;
+
+    const arrow = (d) => `<path d="${d}" class="kg-edge-line" marker-end="url(#${uid}-arrow)" />`;
+    const directSvg = edges
+      .filter((e) => !elbows.includes(e))
+      .map((e) => {
+        const s = geo.get(e.source);
+        const t = geo.get(e.target);
+        const sy = s.top < t.top ? s.top + s.h : s.top;
+        const ty = s.top < t.top ? t.top : t.top + t.h;
+        const lines = directLabels.get(e);
+        return `<g class="kg-edge"><title>${escapeHtml(kgEdgeLabelLines(e, isCascade).join(" · "))}</title>
+          ${arrow(`M${cx},${sy} L${cx},${ty}`)}
+          ${kgLabelBox(lines, cx + 14, (sy + ty) / 2, "start")}
+        </g>`;
+      })
+      .join("");
+
+    const entryCount = new Map();
+    const stubCount = new Map();
+    const elbowSvg = elbows
+      .map((e, k2) => {
+        const laneX = V.pad + (elbows.length - 1 - k2) * V.laneGap + 2;
+        const upperId = idx.get(e.source) < idx.get(e.target) ? e.source : e.target;
+        const lowerId = upperId === e.source ? e.target : e.source;
+        const u = geo.get(upperId);
+        const l = geo.get(lowerId);
+        const ce = entryCount.get(upperId) || 0;
+        entryCount.set(upperId, ce + 1);
+        const cs = stubCount.get(lowerId) || 0;
+        stubCount.set(lowerId, cs + 1);
+        const entryY = Math.max(u.top + 8, u.cy + Math.min(u.h / 2 - 8, 12) - ce * 10);
+        const stubY = Math.min(l.top + l.h - 8, l.cy + 8 + cs * 10);
+        const pts =
+          upperId === e.target
+            ? [[boxX, stubY], [laneX, stubY], [laneX, entryY], [boxX, entryY]]
+            : [[boxX, entryY], [laneX, entryY], [laneX, stubY], [boxX, stubY]];
+        const lines = elbowLabels.get(e);
+        return `<g class="kg-edge"><title>${escapeHtml(kgEdgeLabelLines(e, isCascade).join(" · "))}</title>
+          ${arrow("M" + pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" L"))}
+          ${kgLabelBox(lines, laneX + 12, l.top - rowGap / 2, "start")}
+        </g>`;
+      })
+      .join("");
+
+    const nodesSvg = [...geo.values()]
+      .map((g) => {
+        const n = g.node;
+        const kindCls = n.kind === "agency" ? "agency" : n.kind === "draft" ? "draft" : n.kind === "hub" ? "hub" : "active";
+        const textCls = n.kind === "agency" ? "kg-node-text kg-node-text-agency" : "kg-node-text";
+        const startY = g.cy - ((g.lines.length - 1) * V.lineH) / 2;
+        return `<g class="kg-node kg-node-${kindCls}"><title>${escapeHtml(n.label)}</title>
+          <rect x="${boxX}" y="${g.top}" width="${boxW}" height="${g.h}" rx="${n.kind === "agency" ? 18 : 8}" />
+          <text class="${textCls}" text-anchor="middle" dominant-baseline="central">${g.lines
+            .map((ln, i) => `<tspan x="${cx}" y="${(startY + i * V.lineH).toFixed(1)}">${escapeHtml(ln)}</tspan>`)
+            .join("")}</text>
+        </g>`;
+      })
+      .join("");
+
+    return `<figure class="kg-diagram">
+      <svg class="kg-svg kg-svg-vertical" viewBox="0 0 ${V.width} ${height}" role="img" aria-label="${escapeHtml(summary)}" preserveAspectRatio="xMidYMin meet">
+        <defs>
+          <marker id="${uid}-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" class="kg-arrow-head" />
+          </marker>
+        </defs>
+        ${directSvg}
+        ${elbowSvg}
+        ${nodesSvg}
+      </svg>
+    </figure>`;
+  }
+
+  function kgRenderSvg(k, graph, summary, bucket) {
+    if (!graph || !graph.nodes.length) return "";
+    const uid = `kg${++kgSvgSeq}`;
+    if (bucket === "vertical") return kgRenderSvgVertical(k, graph, summary, uid);
+    const isCascade = k.insight_type === "CASCADE_IMPACT";
+    const { width, height, pos } = kgLayout(graph, isCascade);
+
+    const edgesSvg = graph.edges
+      .map((e) => {
+        const a = pos.get(e.source);
+        const b = pos.get(e.target);
+        if (!a || !b) return "";
+        let d;
+        let lx;
+        let ly;
+        if (a.col === b.col) {
+          const x1 = a.cx + KG_SVG.boxW / 2;
+          const x2 = b.cx + KG_SVG.boxW / 2;
+          const bulge = Math.max(x1, x2) + 60;
+          d = `M${x1},${a.cy} C${bulge},${a.cy} ${bulge},${b.cy} ${x2 + 4},${b.cy}`;
+          lx = bulge - 12;
+          ly = (a.cy + b.cy) / 2;
+        } else {
+          const s = kgAnchor(a, b.cx, b.cy);
+          const t = kgAnchor(b, a.cx, a.cy);
+          d = `M${s.x.toFixed(1)},${s.y.toFixed(1)} L${t.x.toFixed(1)},${t.y.toFixed(1)}`;
+          lx = (s.x + t.x) / 2;
+          ly = (s.y + t.y) / 2;
+        }
+        const lines = kgEdgeLabelLines(e, isCascade);
+        const lw = Math.max(...lines.map((l) => l.length)) * 7.2 + 14;
+        const lh = lines.length * 15 + 6;
+        const hl = escapeHtml(lines.join(" · "));
+        return `<g class="kg-edge">
+          <title>${hl}</title>
+          <path d="${d}" class="kg-edge-line" marker-end="url(#${uid}-arrow)" />
+          <rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - lh / 2).toFixed(1)}" width="${lw.toFixed(1)}" height="${lh}" rx="5" class="kg-edge-label-bg" />
+          <text class="kg-edge-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${lines
+            .map(
+              (ln, i) =>
+                `<tspan x="${lx.toFixed(1)}" y="${(ly + (i - (lines.length - 1) / 2) * 15).toFixed(1)}">${escapeHtml(ln)}</tspan>`
+            )
+            .join("")}</text>
+        </g>`;
+      })
+      .join("");
+
+    const nodesSvg = [...pos.values()]
+      .map((p) => {
+        const n = p.node;
+        const title = `<title>${escapeHtml(n.label)}</title>`;
+        if (n.kind === "agency") {
+          const lines = kgWrapLabel(n.label, KG_SVG.agencyChars, KG_SVG.maxLines);
+          return `<g class="kg-node kg-node-agency">${title}
+            <circle cx="${p.cx}" cy="${p.cy}" r="${KG_SVG.agencyR}" />
+            ${kgSvgText(lines, p.cx, p.cy, "kg-node-text kg-node-text-agency")}
+          </g>`;
+        }
+        const kindCls = n.kind === "draft" ? "draft" : n.kind === "hub" ? "hub" : "active";
+        const lines = kgWrapLabel(n.label, KG_SVG.lawChars, KG_SVG.maxLines);
+        return `<g class="kg-node kg-node-${kindCls}">${title}
+          <rect x="${p.cx - KG_SVG.boxW / 2}" y="${p.cy - KG_SVG.boxH / 2}" width="${KG_SVG.boxW}" height="${KG_SVG.boxH}" rx="8" />
+          ${kgSvgText(lines, p.cx, p.cy, "kg-node-text")}
+        </g>`;
+      })
+      .join("");
+
+    return `<figure class="kg-diagram">
+      <div class="kg-diagram-scroll">
+        <svg class="kg-svg kg-svg-horizontal" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(summary)}" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <marker id="${uid}-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" class="kg-arrow-head" />
+            </marker>
+          </defs>
+          ${edgesSvg}
+          ${nodesSvg}
+        </svg>
+      </div>
+    </figure>`;
+  }
+
+  function kgLawsOf(graph, kinds) {
+    return graph ? graph.nodes.filter((n) => kinds.includes(n.kind)).map((n) => n.label) : [];
+  }
+
+  function kgCardTitle(k, graph) {
+    if (k.insight_type === "CASCADE_IMPACT") {
+      const hub = (graph && graph.nodes.find((n) => n.kind === "hub")) || null;
+      const hubLabel = hub ? hub.label : (k.involved_laws || [])[1] || "суурь хууль";
+      const downstream = graph ? kgLawsOf(graph, ["downstream"]).length : Math.max(0, (k.involved_laws || []).length - 2);
+      return `Төсөл “${hubLabel}”-д нөлөөлснөөр ${downstream} хуульд дам нөлөө үзүүлнэ`;
+    }
+    const n = graph ? kgLawsOf(graph, ["draft", "active"]).length : (k.involved_laws || []).length;
+    return `“${k.agency_name || "Байгууллага"}”-д “${k.domain_label || "тодорхой"}” чиглэлийн чиг үүргийг ${n} хууль давхар олгож байна`;
+  }
+
+  function kgExplanation(k, graph) {
+    if (k.insight_type === "CASCADE_IMPACT") {
+      const hub = graph && graph.nodes.find((n) => n.kind === "hub");
+      const hubLabel = hub ? hub.label : (k.involved_laws || [])[1] || "суурь хууль";
+      const downstream = graph ? kgLawsOf(graph, ["downstream"]) : (k.involved_laws || []).slice(2);
+      const draftEdge = graph && hub ? graph.edges.find((e) => e.target === hub.id) : null;
+      const verb =
+        draftEdge && String(draftEdge.relation).toUpperCase() === "ALTERS_OR_CONTRADICTS"
+          ? "зохицуулалтыг өөрчилж эсвэл түүнтэй зөрчилдөж"
+          : "заалтыг иш татаж";
+      return (
+        `Төсөл “${hubLabel}”-ийн ${verb} байна. ` +
+        `Энэ хуульд тулгуурласан ${downstream.map((l) => `“${l}”`).join(", ") || "бусад хууль"}-ийн холбогдох заалтыг ` +
+        "хамт шалгаж, шаардлагатай бол дагалдах өөрчлөлт оруулах хэрэгтэй."
+      );
+    }
+    const active = graph ? kgLawsOf(graph, ["active"]) : (k.involved_laws || []).slice(1);
+    return (
+      `Төсөл болон хүчин төгөлдөр ${active.map((l) => `“${l}”`).join(", ") || "хууль"} нь “${k.agency_name || "байгууллага"}”-д ` +
+      `“${k.domain_label || ""}” чиглэлийн ижил төстэй чиг үүргийг тус тусдаа олгож байна. ` +
+      "Чиг үүргийг зааглахгүй бол аль хуулийн дагуу хэрэгжүүлэх нь тодорхойгүй болж, хариуцлага давхардах эрсдэлтэй."
+    );
+  }
+
+  function kgParseExcerpts(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return null;
+    const out = [];
+    for (const seg of raw.split(/\s+\|\s+/)) {
+      const m = seg.match(/^\[([^\]]+)\]:\s*([\s\S]*)$/);
+      if (!m) return null;
+      let law = m[1].trim();
+      let code = "";
+      const cm = law.match(/^(.*?)\s+(\d[\w./-]*)$/);
+      if (cm) {
+        law = cm[1].trim();
+        code = cm[2];
+      }
+      const isDraft = /^төсөл(\s|$)/i.test(law);
+      out.push({ law: isDraft ? "Төсөл" : law, code, text: m[2].trim(), isDraft });
+    }
+    return out.length ? out : null;
+  }
+
+  function kgRenderCompare(k) {
+    const segs = kgParseExcerpts(k.verbatim_source_text);
+    if (!segs) {
+      return k.verbatim_source_text
+        ? `<div class="verbatim-box"><strong>Эх бичвэр:</strong> «${escapeHtml(k.verbatim_source_text)}»</div>`
+        : "";
+    }
+    const seg = (s) => `
+      <div class="kg-excerpt ${s.isDraft ? "kg-excerpt-draft" : "kg-excerpt-active"}">
+        <div class="kg-excerpt-head">${escapeHtml(s.law)}${s.code ? ` · ${escapeHtml(s.code)} заалт` : ""}</div>
+        <div class="kg-excerpt-text">${escapeHtml(s.text)}</div>
+      </div>`;
+    const drafts = segs.filter((s) => s.isDraft);
+    const others = segs.filter((s) => !s.isDraft);
+    const cols = [drafts, others].filter((c) => c.length);
+    return `<div class="kg-compare">
+      <div class="kg-subhead">Заалтын харьцуулалт</div>
+      <div class="kg-compare-grid${cols.length > 1 ? "" : " kg-compare-single"}">
+        ${cols.map((c) => `<div class="kg-compare-col">${c.map(seg).join("")}</div>`).join("")}
+      </div>
+    </div>`;
+  }
+
+  function kgTechPath(path) {
+    const segs = String(path || "")
+      .split(/\s+[|;]\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!segs.length) return "";
+    const readable = (s) => s.replace(/\b[A-Z][A-Z_]{2,}\b/g, (code) => KG_RELATION_LABELS[code] || code);
+    return `<details class="kg-tech">
+      <summary>Техникийн дэлгэрэнгүй</summary>
+      <ul>${segs.map((s) => `<li>${escapeHtml(readable(s))}</li>`).join("")}</ul>
+    </details>`;
+  }
+
+  function kgRenderOverview(items) {
+    const collisions = items.filter((k) => k.insight_type === "MANDATE_COLLISION").length;
+    const cascades = items.filter((k) => k.insight_type === "CASCADE_IMPACT").length;
+    const high = items.filter((k) => kgSeverity(k) === "HIGH").length;
+    const tile = (value, label, extra) =>
+      `<div class="kg-stat${extra || ""}"><span class="kg-stat-value">${value}</span><span class="kg-stat-label">${escapeHtml(label)}</span></div>`;
+    return `<section class="kg-overview">
+      <div class="kg-stats">
+        ${tile(collisions, "Чиг үүргийн давхардал")}
+        ${tile(cascades, "Дам нөлөөлөл")}
+        ${tile(high, "Өндөр эрсдэлтэй", " kg-stat-high")}
+      </div>
+      <div class="kg-howto">
+        <div class="kg-subhead">Хэрхэн унших вэ?</div>
+        <p><strong>Давхардал</strong> гэдэг нь нэг байгууллагад нэг чиглэлийн чиг үүргийг хэд хэдэн хууль давхар олгосныг хэлнэ.
+        <strong>Дам нөлөөлөл</strong> гэдэг нь төсөл суурь хуулийг өөрчилснөөр түүнд тулгуурласан бусад хуульд нөлөөлөхийг хэлнэ.</p>
+        <ul class="kg-legend">
+          <li><span class="kg-swatch kg-swatch-draft"></span>Төсөл</li>
+          <li><span class="kg-swatch kg-swatch-active"></span>Хүчин төгөлдөр хууль</li>
+          <li><span class="kg-swatch kg-swatch-agency"></span>Байгууллага</li>
+          <li><svg class="kg-swatch-arrow" viewBox="0 0 28 10" aria-hidden="true"><line x1="1" y1="5" x2="21" y2="5" /><path d="M20,1 L27,5 L20,9 z" /></svg>Харилцаа</li>
+        </ul>
+      </div>
+    </section>`;
+  }
+
+  function kgRenderMatrix(items) {
+    const collisions = items.filter((k) => k.insight_type === "MANDATE_COLLISION");
+    if (!collisions.length) return "";
+    const columns = new Map(); // key -> {label, isDraft}
+    const rows = new Map(); // key -> {agency, domain, cells: Map(colKey -> Set(codes)), sev}
+    collisions.forEach((k) => {
+      const graph = kgGraphFor(k);
+      const rowKey = `${kgNormKey(k.agency_name)}|${kgNormKey(k.domain_label)}`;
+      if (!rows.has(rowKey)) {
+        rows.set(rowKey, { agency: k.agency_name || "", domain: k.domain_label || "", cells: new Map() });
+      }
+      const row = rows.get(rowKey);
+      const assign = (label, isDraft, code) => {
+        const ck = kgNormKey(label);
+        if (!ck) return;
+        if (!columns.has(ck)) columns.set(ck, { label, isDraft });
+        if (isDraft) columns.get(ck).isDraft = true;
+        if (!row.cells.has(ck)) row.cells.set(ck, new Set());
+        if (code) row.cells.get(ck).add(code);
+      };
+      if (graph) {
+        const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+        graph.edges.forEach((e) => {
+          const src = byId.get(e.source);
+          const tgt = byId.get(e.target);
+          if (!src || !tgt || tgt.kind !== "agency" || src.kind === "agency") return;
+          assign(src.label, src.kind === "draft", e.provision_code);
+        });
+      } else {
+        (k.involved_laws || []).forEach((l, i) => assign(l, i === 0, ""));
+      }
+    });
+    const cols = [...columns.entries()].sort((a, b) => Number(b[1].isDraft) - Number(a[1].isDraft));
+    const head = cols
+      .map(
+        ([, c]) =>
+          `<th scope="col" class="${c.isDraft ? "kg-col-draft" : "kg-col-active"}" title="${escapeHtml(c.label)}">
+            <span class="kg-col-kind">${c.isDraft ? "Төсөл" : "Хүчин төгөлдөр"}</span>
+            <span class="kg-col-title">${escapeHtml(c.label)}</span>
+          </th>`
+      )
+      .join("");
+    const body = [...rows.values()]
+      .map((r) => {
+        const dup = r.cells.size >= 2;
+        const cells = cols
+          .map(([ck]) => {
+            const codes = r.cells.get(ck);
+            if (!codes) return `<td class="kg-cell-empty"></td>`;
+            const chips = codes.size
+              ? [...codes].map((c) => `<span class="kg-code-chip">${escapeHtml(c)}</span>`).join("")
+              : `<span class="kg-code-chip">✓</span>`;
+            return `<td>${chips}</td>`;
+          })
+          .join("");
+        return `<tr class="${dup ? "kg-row-dup" : ""}">
+          <th scope="row"><div class="kg-row-agency">${escapeHtml(r.agency)}</div><div class="kg-row-domain">${escapeHtml(r.domain)}</div></th>
+          ${cells}
+          <td class="kg-cell-verdict">${dup ? `<span class="kg-dup-tag">Давхардал</span>` : ""}</td>
+        </tr>`;
+      })
+      .join("");
+    return `<section class="kg-matrix-card">
+      <div class="kg-subhead">Байгууллага × Хууль</div>
+      <p class="kg-caption">Аль хууль аль байгууллагад ямар чиг үүрэг олгож байгааг харуулна. Нэг мөрөнд 2+ хууль байвал давхардал.</p>
+      <div class="kg-matrix-scroll">
+        <table class="kg-matrix">
+          <thead><tr><th scope="col" class="kg-matrix-corner">Байгууллага / чиглэл</th>${head}<th scope="col" class="kg-matrix-corner">Дүгнэлт</th></tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+    </section>`;
+  }
+
+  function kgRenderCard(k, bucket) {
+    const sev = kgSeverity(k);
+    const graph = kgGraphFor(k);
+    const title = kgCardTitle(k, graph);
+    const urls = Array.isArray(k.source_urls) ? k.source_urls.map(safeUrl).filter(Boolean) : [];
+    return `
+      <article class="insight-card kg-card sev-${sev}">
+        <div class="insight-head">
+          <div class="badge-group">
+            <span class="badge badge-${sev}">${escapeHtml(KG_SEVERITY_LABELS[sev])}</span>
+            <span class="badge badge-type">${escapeHtml(KG_TYPE_LABELS[k.insight_type] || k.insight_type || "")}</span>
+          </div>
+        </div>
+        <h3 class="insight-title kg-card-title">${escapeHtml(title)}</h3>
+        ${graph ? kgRenderSvg(k, graph, `Диаграм: ${title}`, bucket) : ""}
+        <div class="kg-explain">
+          <div class="kg-subhead">Энэ юу гэсэн үг вэ?</div>
+          <p>${escapeHtml(kgExplanation(k, graph))}</p>
+        </div>
+        ${kgRenderCompare(k)}
+        <div class="revision-box">
+          <div>
+            <div style="font-size:0.74rem; text-transform:uppercase; font-weight:700; color:#047857;">Зөвлөмж</div>
+            <div class="revision-text">${escapeHtml(k.recommendation)}</div>
+          </div>
+        </div>
+        ${
+          urls.length
+            ? `<div style="margin-top:8px; display:flex; gap:10px; flex-wrap:wrap;">
+                ${urls.map((u, i) => `<a class="source-link" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 Эх сурвалж ${i + 1}</a>`).join("")}
+              </div>`
+            : ""
+        }
+        ${kgTechPath(k.path_description)}
+      </article>
+    `;
+  }
+
+  let kgRenderedBucket = null;
+
   function renderKgInsights() {
     const container = document.getElementById("kg-container");
     const items = (currentReport && currentReport.kg_insights) || [];
+    kgRenderedBucket = null;
     if (!items.length) {
       container.innerHTML = `<div class="empty-state">Чиг үүргийн граф болон олон шатлалт нөлөөллийн зөрчил илрээгүй байна.</div>`;
       return;
     }
-
-    container.innerHTML = items
-      .map((k) => {
-        const typeText =
-          k.insight_type === "MANDATE_COLLISION"
-            ? "Чиг үүргийн мөргөлдөөн (MANDATE_COLLISION)"
-            : "Олон шатлалт нөлөөлөл (CASCADE_IMPACT)";
-        const laws = Array.isArray(k.involved_laws) ? k.involved_laws : [];
-        const urls = Array.isArray(k.source_urls) ? k.source_urls.map(safeUrl).filter(Boolean) : [];
-        return `
-          <article class="insight-card sev-${escapeHtml(k.severity || "MEDIUM")}">
-            <div class="insight-head">
-              <div class="badge-group">
-                <span class="badge badge-${escapeHtml(k.severity || "MEDIUM")}">${escapeHtml(k.severity || "MEDIUM")}</span>
-                <span class="badge badge-type">${escapeHtml(typeText)}</span>
-              </div>
-              <span style="font-size:0.82rem; font-weight:600; color:var(--text-muted);">
-                🏛️ ${escapeHtml(k.agency_name || "Эрх бүхий байгууллага")} • ${escapeHtml(k.domain_label || "")}
-              </span>
-            </div>
-            <div class="law-chips">
-              ${laws.map((l) => `<span class="law-chip">📜 ${escapeHtml(l)}</span>`).join("")}
-            </div>
-            <div class="verbatim-box">
-              <strong>Чиг үүргийн зам / нөлөөлөл:</strong> ${escapeHtml(k.path_description)}
-              ${k.verbatim_source_text ? `<br /><strong>Эх бичвэр:</strong> «${escapeHtml(k.verbatim_source_text)}»` : ""}
-            </div>
-            <div class="revision-box">
-              <div>
-                <div style="font-size:0.74rem; text-transform:uppercase; font-weight:700; color:#047857;">Зөвлөмж</div>
-                <div class="revision-text">${escapeHtml(k.recommendation)}</div>
-              </div>
-            </div>
-            ${
-              urls.length
-                ? `<div style="margin-top:8px; display:flex; gap:10px; flex-wrap:wrap;">
-                    ${urls.map((u, i) => `<a class="source-link" href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">🔗 Эх сурвалж ${i + 1}</a>`).join("")}
-                  </div>`
-                : ""
-            }
-          </article>
-        `;
-      })
-      .join("");
+    const sorted = items
+      .map((k, i) => ({ k, i }))
+      .sort((a, b) => KG_SEVERITY_ORDER[kgSeverity(a.k)] - KG_SEVERITY_ORDER[kgSeverity(b.k)] || a.i - b.i)
+      .map((x) => x.k);
+    const bucket = kgLayoutBucket();
+    kgRenderedBucket = bucket;
+    container.innerHTML =
+      kgRenderOverview(items) + kgRenderMatrix(items) + sorted.map((k) => kgRenderCard(k, bucket)).join("");
   }
+
+  /** Re-render the KG tab only when the diagram layout bucket (vertical/horizontal) actually changes. */
+  function kgRerenderIfBucketChanged() {
+    if (kgRenderedBucket && kgLayoutBucket() !== kgRenderedBucket) renderKgInsights();
+  }
+
+  let kgResizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(kgResizeTimer);
+    kgResizeTimer = setTimeout(kgRerenderIfBucketChanged, 200);
+  });
 
   function renderZzsProposals() {
     const container = document.getElementById("zzs-container");

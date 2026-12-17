@@ -592,6 +592,9 @@ class KGOverlapInsight:
     disclaimer: str = PRELIMINARY_DISCLAIMER_MN
     verbatim_source_text: str = ""
     source_url: str = KHTTKH_SOURCE_URL
+    # Structured graph for UI diagrams: {"nodes": [{id, label, kind}], "edges": [{source, target, relation, provision_code}]}
+    # kind ∈ {"draft", "active", "agency", "hub", "downstream"}
+    graph: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize KG insight to dictionary."""
@@ -607,7 +610,47 @@ class KGOverlapInsight:
             "disclaimer": self.disclaimer,
             "verbatim_source_text": self.verbatim_source_text,
             "source_url": self.source_url,
+            "graph": {
+                "nodes": [dict(n) for n in self.graph.get("nodes", [])],
+                "edges": [dict(e) for e in self.graph.get("edges", [])],
+            }
+            if self.graph
+            else {},
         }
+
+
+class _InsightGraphBuilder:
+    """Collects deduplicated nodes/edges for one KG insight (nodes deduped by normalized title)."""
+
+    def __init__(self) -> None:
+        self.nodes: list[dict[str, str]] = []
+        self.edges: list[dict[str, str]] = []
+        self._ids: dict[str, str] = {}
+        self._edge_keys: set[tuple[str, str, str]] = set()
+
+    def node(self, label: str, kind: str) -> str:
+        if kind == "agency":
+            key = "agency:" + re.sub(r"\s+", " ", label).strip().lower()
+        else:
+            key = "law:" + (_canonicalize_law_name(label) or label)
+        if key in self._ids:
+            return self._ids[key]
+        node_id = f"n{len(self.nodes)}"
+        self._ids[key] = node_id
+        self.nodes.append({"id": node_id, "label": label, "kind": kind})
+        return node_id
+
+    def edge(self, source: str, target: str, relation: str, provision_code: str = "") -> None:
+        ekey = (source, target, relation)
+        if source == target or ekey in self._edge_keys:
+            return
+        self._edge_keys.add(ekey)
+        self.edges.append(
+            {"source": source, "target": target, "relation": relation, "provision_code": provision_code or ""}
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"nodes": list(self.nodes), "edges": list(self.edges)}
 
 
 @dataclass
@@ -1229,6 +1272,14 @@ class KnowledgeGraphAnalyzer:
             if not excerpt_parts:
                 excerpt_parts.append(f"«{draft_node.title}» -> {entry['agency_name']}")
 
+            col_graph = _InsightGraphBuilder()
+            draft_id = col_graph.node(draft_node.title, "draft")
+            agency_id = col_graph.node(entry["agency_name"], "agency")
+            col_graph.edge(draft_id, agency_id, "ASSIGNS_MANDATE_TO", d_m["provision_code"] or "")
+            for a_node, a_m, _, _ in active_hits:
+                act_id = col_graph.node(a_node.title, "active")
+                col_graph.edge(act_id, agency_id, "ASSIGNS_MANDATE_TO", a_m["provision_code"] or "")
+
             insights.append(
                 KGOverlapInsight(
                     insight_type="MANDATE_COLLISION",
@@ -1247,6 +1298,7 @@ class KnowledgeGraphAnalyzer:
                     disclaimer=PRELIMINARY_DISCLAIMER_MN,
                     verbatim_source_text=" | ".join(excerpt_parts),
                     source_url=source_urls[0] if source_urls else KHTTKH_SOURCE_URL,
+                    graph=col_graph.to_dict(),
                 )
             )
 
@@ -1348,6 +1400,8 @@ class KnowledgeGraphAnalyzer:
             visited_rev: set[str] = {hub_norm, draft_norm_title}
             queue: deque[tuple[str, list[str]]] = deque([(hub_norm, [hub_node.title])])
             dependent_excerpts: list[str] = []
+            # Provision code in the referencing law, keyed by (referencing title, referenced title)
+            ref_codes: dict[tuple[str, str], str] = {}
 
             while queue:
                 curr_norm, chain = queue.popleft()
@@ -1360,6 +1414,7 @@ class KnowledgeGraphAnalyzer:
                     dep_node = node_by_norm.get(dep_norm)
                     dep_title = dep_node.title if dep_node else dep_norm
                     new_chain = chain + [dep_title]
+                    ref_codes[(dep_title, chain[-1])] = dep_code or ""
                     downstream_chains.append(new_chain)
                     if dep_raw:
                         dependent_excerpts.append(f"[{dep_title} {dep_code}]: {dep_raw}")
@@ -1380,6 +1435,7 @@ class KnowledgeGraphAnalyzer:
                     tgt_node = node_by_norm.get(tgt_norm)
                     tgt_title = tgt_node.title if tgt_node else tgt_norm
                     new_chain = chain + [tgt_title]
+                    ref_codes[(chain[-1], tgt_title)] = tgt_code or ""
                     transitive_chains.append(new_chain)
                     if tgt_raw:
                         dependent_excerpts.append(f"[{hub_node.title} {tgt_code}]: {tgt_raw}")
@@ -1414,6 +1470,22 @@ class KnowledgeGraphAnalyzer:
                     + " ".join(f"--[REFERENCES_LAW]--> «{nxt}»" for nxt in ch[1:])
                 )
 
+            cas_graph = _InsightGraphBuilder()
+            cas_draft_id = cas_graph.node(draft_node.title, "draft")
+            hub_id = cas_graph.node(hub_node.title, "hub")
+            cas_graph.edge(cas_draft_id, hub_id, rel_label, impact_info["code"] or "")
+            for ch in downstream_chains:
+                # Downstream law references the previous law in the chain: source = referencing law
+                for prev_title, nxt_title in zip(ch, ch[1:]):
+                    prev_id = cas_graph.node(prev_title, "downstream")
+                    nxt_id = cas_graph.node(nxt_title, "downstream")
+                    cas_graph.edge(nxt_id, prev_id, "REFERENCES_LAW", ref_codes.get((nxt_title, prev_title), ""))
+            for ch in transitive_chains:
+                for prev_title, nxt_title in zip(ch, ch[1:]):
+                    prev_id = cas_graph.node(prev_title, "downstream")
+                    nxt_id = cas_graph.node(nxt_title, "downstream")
+                    cas_graph.edge(prev_id, nxt_id, "REFERENCES_LAW", ref_codes.get((prev_title, nxt_title), ""))
+
             domain_labels = extract_domain_labels(
                 f"{hub_node.title} {impact_info['excerpt']}",
                 hub_node.title,
@@ -1445,6 +1517,7 @@ class KnowledgeGraphAnalyzer:
                     disclaimer=PRELIMINARY_DISCLAIMER_MN,
                     verbatim_source_text=verbatim,
                     source_url=cascade_urls[0] if cascade_urls else hub_node.source_url,
+                    graph=cas_graph.to_dict(),
                 )
             )
 

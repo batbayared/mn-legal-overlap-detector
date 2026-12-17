@@ -372,3 +372,15 @@ def test_health_v21_and_demo_payload_zero_cost(monkeypatch):
         assert len(body["methodology_analysis"]["prohibition_sanction_matrix"]) >= 2
         assert len(body["methodology_analysis"]["delegated_acts"]) >= 1
 
+        kg = body["kg_insights"]
+        assert len(kg) == 3
+        assert body["summary"]["kg_insights_count"] == 3
+        assert [k["insight_type"] for k in kg].count("MANDATE_COLLISION") == 2
+        assert [k["insight_type"] for k in kg].count("CASCADE_IMPACT") == 1
+        for k in kg:
+            node_ids = {n["id"] for n in k["graph"]["nodes"]}
+            assert k["graph"]["edges"]
+            assert all(e["source"] in node_ids and e["target"] in node_ids for e in k["graph"]["edges"])
+            assert k["verbatim_source_text"].startswith("[Төсөл ")
+            assert all(u.startswith("https://legalinfo.mn/mn/detail?lawId=") for u in k["source_urls"])
+
