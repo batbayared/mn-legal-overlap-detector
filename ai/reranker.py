@@ -200,7 +200,9 @@ class CandidateReranker:
             penalty += 0.50
 
         base = 0.48 * cos_sim + 0.27 * lex_sim + 0.25 * phrase_ngram
-        raw_score = base + term_bonus + contradiction_bonus + mandate_bonus - penalty
+        graph_score = float(getattr(candidate, "graph_score", 0.0) or 0.0)
+        graph_bonus = min(0.18, 0.20 * max(0.0, min(1.0, graph_score)))
+        raw_score = base + term_bonus + contradiction_bonus + mandate_bonus + graph_bonus - penalty
         return round(float(max(0.0, min(1.0, raw_score))), 4)
 
     def score_candidates(self, candidates: Sequence[T]) -> list[tuple[T, float]]:

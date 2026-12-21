@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -179,21 +179,28 @@ class PostgresLegalStore:
             return {"initialized": True, **stats}
 
     def init_schema(self) -> None:
-        """Ensure PostgreSQL schema is migrated to Alembic head (0003)."""
+        """Ensure PostgreSQL schema is migrated to Alembic head (0004)."""
         with self._connect_raw() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT to_regclass('public.alembic_version'),
                        to_regclass('public.audit_jobs'),
                        to_regclass('public.revoked_tokens'),
-                       to_regclass('public.audit_runs');
+                       to_regclass('public.audit_runs'),
+                       to_regclass('public.ontology_entities');
                 """
             )
-            alembic_tbl, jobs_tbl, revoked_tbl, runs_tbl = cur.fetchone() or (None, None, None, None)
-            if alembic_tbl and jobs_tbl and revoked_tbl and runs_tbl:
+            alembic_tbl, jobs_tbl, revoked_tbl, runs_tbl, ont_tbl = cur.fetchone() or (
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            if alembic_tbl and jobs_tbl and revoked_tbl and runs_tbl and ont_tbl:
                 cur.execute("SELECT version_num FROM alembic_version LIMIT 1;")
                 row = cur.fetchone()
-                if row and row[0] == "0003":
+                if row and row[0] == "0004":
                     return
 
         alembic_ini = Path(__file__).resolve().parents[1] / "alembic.ini"
@@ -1566,4 +1573,616 @@ class PostgresLegalStore:
             "total_cost_usd": round(float(total_cost), 6),
             "avg_latency_ms": round(float(avg_lat), 2),
             "by_endpoint": by_endpoint,
+        }
+
+    # ------------------------------------------------------------------
+    # Ontology + Multi-Hop Graph RAG Persistence & Retrieval
+    # ------------------------------------------------------------------
+
+    def ontology_stats(self) -> dict[str, Any]:
+        """Return counts of ontology entities, relations, mentions, and indexed acts."""
+        empty: dict[str, Any] = {
+            "total_entities": 0,
+            "total_relations": 0,
+            "total_mentions": 0,
+            "indexed_acts": 0,
+            "by_entity_type": {},
+            "by_relation_type": {},
+        }
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT to_regclass('public.ontology_entities'),
+                       to_regclass('public.ontology_relations'),
+                       to_regclass('public.ontology_mentions');
+                """
+            )
+            t1, t2, t3 = cur.fetchone() or (None, None, None)
+            if not (t1 and t2 and t3):
+                return empty
+
+            cur.execute("SELECT COUNT(*) FROM ontology_entities")
+            total_entities = _scalar_int(cur)
+            cur.execute("SELECT COUNT(*) FROM ontology_relations")
+            total_relations = _scalar_int(cur)
+            cur.execute("SELECT COUNT(*) FROM ontology_mentions")
+            total_mentions = _scalar_int(cur)
+            cur.execute(
+                """
+                SELECT COUNT(DISTINCT m.act_id)
+                FROM ontology_mentions m
+                JOIN legal_acts a ON m.act_id = a.id
+                WHERE a.is_draft = FALSE AND a.status = 'active'
+                """
+            )
+            indexed_acts = _scalar_int(cur)
+            cur.execute("SELECT entity_type, COUNT(*) FROM ontology_entities GROUP BY entity_type ORDER BY COUNT(*) DESC")
+            by_entity_type = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+            cur.execute(
+                "SELECT relation_type, COUNT(*) FROM ontology_relations GROUP BY relation_type ORDER BY COUNT(*) DESC"
+            )
+            by_relation_type = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+
+        return {
+            "total_entities": total_entities,
+            "total_relations": total_relations,
+            "total_mentions": total_mentions,
+            "indexed_acts": indexed_acts,
+            "by_entity_type": by_entity_type,
+            "by_relation_type": by_relation_type,
+        }
+
+    def upsert_act_ontology(
+        self,
+        act_id: str,
+        entities: Sequence[dict[str, Any]],
+        relations: Sequence[dict[str, Any]],
+        mentions: Sequence[dict[str, Any]],
+        extractor: str = "ontology-anything",
+    ) -> dict[str, int]:
+        """Replace ontology mentions/relations for an act and upsert canonical ontology entities."""
+        aid = _coerce_uuid(act_id)
+        if aid is None:
+            raise ValueError(f"Invalid act_id UUID: {act_id}")
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT entity_id::text FROM ontology_mentions WHERE act_id = %s::uuid
+                UNION
+                SELECT DISTINCT source_entity_id::text FROM ontology_relations WHERE act_id = %s::uuid
+                UNION
+                SELECT DISTINCT target_entity_id::text FROM ontology_relations WHERE act_id = %s::uuid
+                """,
+                (aid, aid, aid),
+            )
+            touched_ids: set[str] = {str(r[0]) for r in cur.fetchall() if r[0]}
+
+            cur.execute("DELETE FROM ontology_mentions WHERE act_id = %s::uuid", (aid,))
+            cur.execute("DELETE FROM ontology_relations WHERE act_id = %s::uuid", (aid,))
+
+            # Deduplicate entities by canonical_key
+            ent_map: dict[str, dict[str, Any]] = {}
+            for ent in entities:
+                ckey = str(ent.get("canonical_key") or "").strip()
+                if not ckey:
+                    continue
+                if ckey not in ent_map:
+                    ent_map[ckey] = dict(ent)
+
+            key_to_id: dict[str, str] = {}
+            if ent_map:
+                ent_rows = []
+                for ckey, ent in ent_map.items():
+                    det_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"oa:{ckey}"))
+                    ent_rows.append(
+                        (
+                            det_uuid,
+                            ckey,
+                            str(ent.get("entity_type") or "Thing"),
+                            str(ent.get("name") or ckey),
+                            str(ent.get("normalized_name") or ""),
+                            Jsonb(dict(ent.get("properties") or {})),
+                            extractor,
+                        )
+                    )
+                cur.executemany(
+                    """
+                    INSERT INTO ontology_entities (
+                        id, canonical_key, entity_type, name, normalized_name, properties_json, extractor
+                    ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (canonical_key) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        normalized_name = EXCLUDED.normalized_name,
+                        properties_json = ontology_entities.properties_json || EXCLUDED.properties_json,
+                        updated_at = NOW()
+                    """,
+                    ent_rows,
+                )
+                cur.execute(
+                    "SELECT canonical_key, id::text FROM ontology_entities WHERE canonical_key = ANY(%s)",
+                    (list(ent_map.keys()),),
+                )
+                for ckey, eid in cur.fetchall():
+                    key_to_id[str(ckey)] = str(eid)
+                    touched_ids.add(str(eid))
+
+            rel_rows = []
+            seen_rel_keys: set[tuple[str, str, str, str]] = set()
+            for rel in relations:
+                src_id = key_to_id.get(str(rel.get("source_key") or ""))
+                tgt_id = key_to_id.get(str(rel.get("target_key") or ""))
+                rtype = str(rel.get("relation_type") or "").strip()
+                pcode = str(rel.get("provision_code") or "")
+                if not src_id or not tgt_id or not rtype:
+                    continue
+                rk = (src_id, tgt_id, rtype, pcode)
+                if rk in seen_rel_keys:
+                    continue
+                seen_rel_keys.add(rk)
+                pid = _coerce_uuid(rel.get("provision_id"))
+                rel_rows.append(
+                    (
+                        str(uuid.uuid4()),
+                        src_id,
+                        tgt_id,
+                        rtype,
+                        aid,
+                        pid,
+                        pcode,
+                        str(rel.get("evidence_quote") or "")[:500],
+                        str(rel.get("locator") or "")[:200],
+                        float(rel.get("confidence", 1.0)),
+                        bool(rel.get("verified", True)),
+                        str(rel.get("strategy") or "mn_legal_statutory"),
+                        Jsonb(dict(rel.get("properties") or {})),
+                    )
+                )
+            if rel_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO ontology_relations (
+                        id, source_entity_id, target_entity_id, relation_type,
+                        act_id, provision_id, provision_code, evidence_quote,
+                        locator, confidence, verified, strategy, properties_json
+                    ) VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    rel_rows,
+                )
+
+            mention_rows = []
+            seen_mentions: set[tuple[str, str, str]] = set()
+            for m in mentions:
+                eid = key_to_id.get(str(m.get("canonical_key") or ""))
+                if not eid:
+                    continue
+                pid = _coerce_uuid(m.get("provision_id"))
+                pcode = str(m.get("provision_code") or "")
+                mk = (eid, pid or "", pcode)
+                if mk in seen_mentions:
+                    continue
+                seen_mentions.add(mk)
+                mention_rows.append(
+                    (
+                        str(uuid.uuid4()),
+                        eid,
+                        aid,
+                        pid,
+                        pcode,
+                        str(m.get("evidence_quote") or "")[:400],
+                        bool(m.get("verified", True)),
+                    )
+                )
+            if mention_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO ontology_mentions (
+                        id, entity_id, act_id, provision_id, provision_code, evidence_quote, verified
+                    ) VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, %s, %s, %s)
+                    """,
+                    mention_rows,
+                )
+
+            if touched_ids:
+                cur.execute(
+                    """
+                    UPDATE ontology_entities e
+                    SET source_act_count = GREATEST(1, COALESCE((
+                        SELECT COUNT(DISTINCT m.act_id)
+                        FROM ontology_mentions m
+                        JOIN legal_acts a ON m.act_id = a.id
+                        WHERE m.entity_id = e.id AND a.is_draft = FALSE AND a.status = 'active'
+                    ), 0)),
+                    updated_at = NOW()
+                    WHERE e.id = ANY(%s::uuid[])
+                    """,
+                    (list(touched_ids),),
+                )
+
+            conn.commit()
+        return {
+            "entities": len(key_to_id),
+            "relations": len(rel_rows),
+            "mentions": len(mention_rows),
+        }
+
+    def find_ontology_entities(
+        self,
+        terms: Sequence[tuple[str, str]],
+        fuzzy_queries: Optional[Sequence[str]] = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        """Match ontology entities by exact (entity_type, normalized_name) and pg_trgm similarity."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.ontology_entities');")
+            if (cur.fetchone() or (None,))[0] is None:
+                return []
+
+            by_id: dict[str, dict[str, Any]] = {}
+            typed_keys = [f"{etype}:{norm}" for etype, norm in terms if etype and norm]
+            untyped_norms = list({norm for etype, norm in terms if not etype and norm})
+
+            if typed_keys:
+                cur.execute(
+                    """
+                    SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                           properties_json, source_act_count
+                    FROM ontology_entities
+                    WHERE canonical_key = ANY(%s)
+                    ORDER BY source_act_count ASC
+                    LIMIT %s
+                    """,
+                    (typed_keys, int(limit)),
+                )
+                for row in _rows_to_dicts(cur):
+                    row["match_kind"] = "exact"
+                    row["match_score"] = 1.0
+                    by_id[row["id"]] = row
+
+            if untyped_norms:
+                cur.execute(
+                    """
+                    SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                           properties_json, source_act_count
+                    FROM ontology_entities
+                    WHERE normalized_name = ANY(%s)
+                    ORDER BY source_act_count ASC
+                    LIMIT %s
+                    """,
+                    (untyped_norms, int(limit)),
+                )
+                for row in _rows_to_dicts(cur):
+                    if row["id"] not in by_id:
+                        row["match_kind"] = "exact_norm"
+                        row["match_score"] = 0.95
+                        by_id[row["id"]] = row
+
+            if fuzzy_queries:
+                cur.execute("SET LOCAL pg_trgm.similarity_threshold = 0.42;")
+                for q in list(fuzzy_queries)[:12]:
+                    clean_q = (q or "").strip()
+                    if len(clean_q) < 3:
+                        continue
+                    cur.execute(
+                        """
+                        SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                               properties_json, source_act_count,
+                               similarity(name, %s) AS sim
+                        FROM ontology_entities
+                        WHERE name %% %s
+                        ORDER BY sim DESC, source_act_count ASC
+                        LIMIT 15
+                        """,
+                        (clean_q, clean_q),
+                    )
+                    for row in _rows_to_dicts(cur):
+                        sim = float(row.pop("sim", 0.5) or 0.5)
+                        eid = row["id"]
+                        if eid not in by_id:
+                            row["match_kind"] = "fuzzy"
+                            row["match_score"] = round(sim, 4)
+                            by_id[eid] = row
+
+            results = list(by_id.values())
+            results.sort(key=lambda r: (-float(r.get("match_score", 0.0)), int(r.get("source_act_count", 1))))
+            return results[: int(limit)]
+
+    def get_ontology_neighborhood(
+        self,
+        entity_ids: Sequence[str],
+        *,
+        sector: Optional[str] = None,
+        exclude_law_id: Optional[str] = None,
+        hops: int = 2,
+        limit_relations: int = 220,
+        limit_provisions: int = 120,
+        include_embeddings: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch 1-hop / 2-hop ontology relations, neighbor entities, and grounded active provisions."""
+        clean_ids = [uid for uid in (_coerce_uuid(e) for e in entity_ids) if uid]
+        if not clean_ids:
+            return {"entities": [], "relations": [], "provisions": []}
+
+        clean_exclude = exclude_law_id.strip() if isinstance(exclude_law_id, str) and exclude_law_id.strip() else None
+        clean_sector = sector.strip() if isinstance(sector, str) and sector.strip() else None
+
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.ontology_entities');")
+            if (cur.fetchone() or (None,))[0] is None:
+                return {"entities": [], "relations": [], "provisions": []}
+
+            relations_by_id: dict[str, dict[str, Any]] = {}
+            frontier: list[str] = list(dict.fromkeys(clean_ids))
+            seen_entities: set[str] = set(frontier)
+
+            max_hops = max(1, min(3, int(hops)))
+            total_budget = max(20, int(limit_relations))
+            if max_hops == 1:
+                hop_budgets = [total_budget]
+            elif max_hops == 2:
+                h1 = max(20, int(total_budget * 0.60))
+                hop_budgets = [h1, max(20, total_budget - h1)]
+            else:
+                h1 = max(20, int(total_budget * 0.50))
+                h2 = max(15, int(total_budget * 0.30))
+                hop_budgets = [h1, h2, max(15, total_budget - h1 - h2)]
+
+            for hop, hop_limit in enumerate(hop_budgets, start=1):
+                if not frontier:
+                    break
+                existing_rel_ids = list(relations_by_id.keys())
+                cur.execute(
+                    """
+                    WITH matched_rels AS (
+                        SELECT r.id::text AS id, r.source_entity_id::text AS source_entity_id,
+                               r.target_entity_id::text AS target_entity_id,
+                               r.relation_type, r.act_id::text AS act_id, a.title AS act_title,
+                               a.source_url, a.sector, a.law_id,
+                               r.provision_id::text AS provision_id, r.provision_code,
+                               r.evidence_quote, r.locator, r.confidence, r.verified, r.strategy,
+                               se.name AS source_name, se.entity_type AS source_type, se.source_act_count AS source_act_count,
+                               te.name AS target_name, te.entity_type AS target_type, te.source_act_count AS target_act_count,
+                               CASE WHEN r.source_entity_id = ANY(%s::uuid[]) THEN r.source_entity_id ELSE r.target_entity_id END AS anchor_id,
+                               CASE WHEN r.source_entity_id = ANY(%s::uuid[]) THEN se.source_act_count ELSE te.source_act_count END AS anchor_act_count,
+                               CASE WHEN r.source_entity_id = ANY(%s::uuid[]) THEN te.source_act_count ELSE se.source_act_count END AS other_act_count,
+                               r.id AS raw_id,
+                               r.act_id AS raw_act_id
+                        FROM ontology_relations r
+                        JOIN ontology_entities se ON r.source_entity_id = se.id
+                        JOIN ontology_entities te ON r.target_entity_id = te.id
+                        JOIN legal_acts a ON r.act_id = a.id
+                        WHERE a.is_draft = FALSE
+                          AND a.status = 'active'
+                          AND (r.source_entity_id = ANY(%s::uuid[]) OR r.target_entity_id = ANY(%s::uuid[]))
+                          AND (%s::text IS NULL OR a.sector = %s::text)
+                          AND (%s::text IS NULL OR a.law_id IS DISTINCT FROM %s::text)
+                          AND (cardinality(%s::uuid[]) = 0 OR NOT (r.id = ANY(%s::uuid[])))
+                    ),
+                    per_act AS (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY anchor_id, raw_act_id
+                                   ORDER BY other_act_count ASC, confidence DESC, raw_id ASC
+                               ) AS act_rn
+                        FROM matched_rels
+                    ),
+                    per_anchor AS (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY anchor_id
+                                   ORDER BY act_rn ASC, other_act_count ASC, confidence DESC, md5(raw_act_id::text) ASC
+                               ) AS anchor_rn
+                        FROM per_act
+                        WHERE act_rn <= 3
+                    )
+                    SELECT id, source_entity_id, target_entity_id,
+                           relation_type, act_id, act_title,
+                           source_url, sector, law_id,
+                           provision_id, provision_code,
+                           evidence_quote, locator, confidence, verified, strategy,
+                           source_name, source_type, source_act_count,
+                           target_name, target_type, target_act_count
+                    FROM per_anchor
+                    ORDER BY anchor_act_count ASC, anchor_rn ASC, other_act_count ASC, confidence DESC
+                    LIMIT %s
+                    """,
+                    (
+                        frontier,
+                        frontier,
+                        frontier,
+                        frontier,
+                        frontier,
+                        clean_sector,
+                        clean_sector,
+                        clean_exclude,
+                        clean_exclude,
+                        existing_rel_ids,
+                        existing_rel_ids,
+                        int(hop_limit),
+                    ),
+                )
+                bridge_candidates: list[tuple[int, int, int, str]] = []
+                for row in _rows_to_dicts(cur):
+                    row["hop"] = hop
+                    rid = row["id"]
+                    if rid not in relations_by_id:
+                        relations_by_id[rid] = row
+                    for nid, ntype, cnt in (
+                        (
+                            row["source_entity_id"],
+                            str(row.get("source_type") or ""),
+                            int(row.get("source_act_count") or 1),
+                        ),
+                        (
+                            row["target_entity_id"],
+                            str(row.get("target_type") or ""),
+                            int(row.get("target_act_count") or 1),
+                        ),
+                    ):
+                        # Skip mega-hubs (>250 acts) and prioritize cross-law bridges (cnt >= 2)
+                        if nid not in seen_entities and cnt <= 250:
+                            seen_entities.add(nid)
+                            is_bridge_bucket = 0 if (cnt >= 2 and ntype != "LegalAct") else (1 if cnt >= 2 else 2)
+                            bridge_candidates.append((is_bridge_bucket, cnt, len(bridge_candidates), nid))
+                bridge_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                frontier = [item[3] for item in bridge_candidates[:40]]
+
+            all_entity_ids = list(seen_entities)
+            cur.execute(
+                """
+                SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                       properties_json, source_act_count, extractor
+                FROM ontology_entities
+                WHERE id = ANY(%s::uuid[])
+                """,
+                (all_entity_ids,),
+            )
+            entities = _rows_to_dicts(cur)
+
+            # Collect grounded provision IDs from relations first, then pad with direct mentions
+            prov_ids: list[str] = []
+            seen_provs: set[str] = set()
+            for r in relations_by_id.values():
+                pid = r.get("provision_id")
+                if pid and pid not in seen_provs:
+                    seen_provs.add(pid)
+                    prov_ids.append(pid)
+
+            rel_prov_count = len(prov_ids)
+            if rel_prov_count < int(limit_provisions):
+                cur.execute(
+                    """
+                    SELECT DISTINCT m.provision_id::text
+                    FROM ontology_mentions m
+                    JOIN legal_acts a ON m.act_id = a.id
+                    WHERE m.entity_id = ANY(%s::uuid[])
+                      AND m.provision_id IS NOT NULL
+                      AND a.is_draft = FALSE
+                      AND a.status = 'active'
+                      AND (%s::text IS NULL OR a.sector = %s::text)
+                      AND (%s::text IS NULL OR a.law_id IS DISTINCT FROM %s::text)
+                    LIMIT %s
+                    """,
+                    (
+                        clean_ids,
+                        clean_sector,
+                        clean_sector,
+                        clean_exclude,
+                        clean_exclude,
+                        int(limit_provisions),
+                    ),
+                )
+                for (pid,) in cur.fetchall():
+                    if pid and pid not in seen_provs:
+                        seen_provs.add(pid)
+                        prov_ids.append(str(pid))
+
+            prov_ids = prov_ids[: max(int(limit_provisions), min(rel_prov_count, 320))]
+            provisions: list[dict[str, Any]] = []
+            if prov_ids:
+                emb_col = ", p.embedding::text AS embedding_str" if include_embeddings else ""
+                cur.execute(
+                    f"""
+                    SELECT p.id::text, p.act_id::text, a.title AS act_title, a.source_url,
+                           a.sector, a.law_id, p.provision_code, p.article_title,
+                           p.raw_text, p.contextual_text{emb_col}
+                    FROM legal_provisions p
+                    JOIN legal_acts a ON p.act_id = a.id
+                    WHERE p.id = ANY(%s::uuid[])
+                      AND a.is_draft = FALSE
+                      AND a.status = 'active'
+                    """,
+                    (prov_ids,),
+                )
+                provisions = _rows_to_dicts(cur)
+
+        return {
+            "entities": entities,
+            "relations": list(relations_by_id.values()),
+            "provisions": provisions,
+        }
+
+    def get_ontology_entity_detail(self, entity_id: str, limit: int = 60) -> Optional[dict[str, Any]]:
+        """Fetch an ontology entity, its incident relations, mentions, and connected acts."""
+        eid = _coerce_uuid(entity_id)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.ontology_entities');")
+            if (cur.fetchone() or (None,))[0] is None:
+                return None
+
+            if eid:
+                cur.execute(
+                    """
+                    SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                           properties_json, source_act_count, extractor
+                    FROM ontology_entities WHERE id = %s::uuid
+                    """,
+                    (eid,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id::text, canonical_key, entity_type, name, normalized_name,
+                           properties_json, source_act_count, extractor
+                    FROM ontology_entities WHERE canonical_key = %s LIMIT 1
+                    """,
+                    (entity_id,),
+                )
+            ent = _row_to_dict(cur, cur.fetchone())
+            if ent is None:
+                return None
+
+            real_id = ent["id"]
+            cur.execute(
+                """
+                SELECT r.id::text, r.source_entity_id::text, r.target_entity_id::text,
+                       r.relation_type, r.act_id::text, a.title AS act_title, a.source_url, a.sector,
+                       r.provision_id::text, r.provision_code, r.evidence_quote, r.locator,
+                       r.confidence, r.verified, r.strategy,
+                       se.name AS source_name, se.entity_type AS source_type,
+                       te.name AS target_name, te.entity_type AS target_type
+                FROM ontology_relations r
+                JOIN ontology_entities se ON r.source_entity_id = se.id
+                JOIN ontology_entities te ON r.target_entity_id = te.id
+                JOIN legal_acts a ON r.act_id = a.id
+                WHERE a.is_draft = FALSE AND a.status = 'active'
+                  AND (r.source_entity_id = %s::uuid OR r.target_entity_id = %s::uuid)
+                ORDER BY r.confidence DESC, a.title ASC
+                LIMIT %s
+                """,
+                (real_id, real_id, int(limit)),
+            )
+            relations = _rows_to_dicts(cur)
+
+            cur.execute(
+                """
+                SELECT m.id::text, m.act_id::text, a.title AS act_title, a.source_url, a.sector,
+                       m.provision_id::text, m.provision_code, m.evidence_quote, m.verified
+                FROM ontology_mentions m
+                JOIN legal_acts a ON m.act_id = a.id
+                WHERE a.is_draft = FALSE AND a.status = 'active'
+                  AND m.entity_id = %s::uuid
+                ORDER BY a.title ASC, m.provision_code ASC
+                LIMIT %s
+                """,
+                (real_id, int(limit)),
+            )
+            mentions = _rows_to_dicts(cur)
+
+        acts_seen: dict[str, dict[str, Any]] = {}
+        for row in [*relations, *mentions]:
+            aid = row.get("act_id")
+            if aid and aid not in acts_seen:
+                acts_seen[aid] = {
+                    "act_id": aid,
+                    "title": row.get("act_title") or "",
+                    "source_url": row.get("source_url") or "",
+                    "sector": row.get("sector") or "",
+                }
+
+        return {
+            "entity": ent,
+            "relations": relations,
+            "mentions": mentions,
+            "connected_acts": list(acts_seen.values()),
         }

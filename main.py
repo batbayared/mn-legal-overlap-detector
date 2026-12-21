@@ -35,8 +35,10 @@ from ai.gap_detector import (
     LegalGapDetector,
     resolve_verified_legalinfo_url,
 )
+from ai.graph_rag import LegalGraphRAGEngine
 from ai.kg_analyzer import KnowledgeGraphAnalyzer, kg_insights_enabled
 from ai.methodology_analyzer import detect_document_type
+from ai.ontology_engine import OntologyAnythingEngine
 from ai.reranker import CandidateReranker
 from ai.runtime_provider import AIRuntimeConfig, resolve_ai_runtime
 from ai.zzs_generator import ZZSCompanionGenerator
@@ -200,7 +202,15 @@ class TextAuditRequest(BaseModel):
     save_findings: bool = True
     llm_model: Optional[str] = None
     use_two_tier: Optional[bool] = None
+    use_graph_rag: bool = True
     document_type: str = Field(default="auto", description="Баримтын төрөл: auto | law_draft | subordinate_act")
+
+
+class GraphRagQueryRequest(BaseModel):
+    query: str = Field(..., min_length=2)
+    sector: Optional[str] = None
+    hops: int = Field(default=2, ge=1, le=3)
+    limit: int = Field(default=25, ge=1, le=100)
 
 
 class ModelCompareRequest(BaseModel):
@@ -260,6 +270,8 @@ class AppState:
     gap_detector: LegalGapDetector
     kg_analyzer: KnowledgeGraphAnalyzer
     zzs_generator: ZZSCompanionGenerator
+    ontology_engine: OntologyAnythingEngine
+    graph_rag: LegalGraphRAGEngine
     job_manager: AuditJobManager
     auth_manager: AuthManager
     dan_adapter: DANSSOAdapter
@@ -289,6 +301,8 @@ def init_runtime() -> None:
     state.gap_detector = LegalGapDetector()
     state.kg_analyzer = KnowledgeGraphAnalyzer()
     state.zzs_generator = ZZSCompanionGenerator()
+    state.ontology_engine = OntologyAnythingEngine()
+    state.graph_rag = LegalGraphRAGEngine(state.ontology_engine)
     state.job_manager = AuditJobManager(
         job_store=state.job_store,
         legal_store=state.store,
@@ -299,6 +313,8 @@ def init_runtime() -> None:
         gap_detector=state.gap_detector,
         kg_analyzer=state.kg_analyzer,
         zzs_generator=state.zzs_generator,
+        ontology_engine=state.ontology_engine,
+        graph_rag=state.graph_rag,
     )
     state.auth_manager = get_auth_manager()
     for attempt in range(3):
@@ -587,6 +603,7 @@ async def _run_audit_pipeline(
     llm_model: Optional[str] = None,
     use_two_tier: Optional[bool] = None,
     document_type: str = "auto",
+    use_graph_rag: bool = True,
 ) -> dict[str, Any]:
     parsed = await asyncio.to_thread(state.parser.parse, cleaned.clean_text, cleaned.title)
     if getattr(cleaned, "amendments", None):
@@ -655,6 +672,28 @@ async def _run_audit_pipeline(
                 )
 
     raw_candidates = await asyncio.to_thread(_find_candidates)
+    llm_warnings: list[str] = []
+
+    ontology_graph_rag: dict[str, Any] = {}
+    if use_graph_rag:
+        draft_ont = await asyncio.to_thread(
+            state.ontology_engine.extract_draft_ontology,
+            parsed,
+            cleaned.clean_text,
+            use_llm=use_llm,
+            llm_model=llm_model,
+        )
+        raw_candidates, ontology_graph_rag = await asyncio.to_thread(
+            state.graph_rag.retrieve_and_fuse,
+            parsed,
+            draft_ont,
+            raw_candidates,
+            state.store,
+            draft_embeddings,
+            sector=sector,
+            exclude_law_id=exclude_law_id,
+        )
+        llm_warnings.extend(list(ontology_graph_rag.get("warnings") or []))
 
     rerank_stats_dict: dict[str, Any] = {
         "input_count": len(raw_candidates),
@@ -686,7 +725,6 @@ async def _run_audit_pipeline(
             max_concurrency=5,
         )
 
-    llm_warnings: list[str] = []
     for item in raw_findings:
         w = item.get("audit_warning")
         if w and w not in llm_warnings:
@@ -819,6 +857,11 @@ async def _run_audit_pipeline(
             if r.get("mapping_status") == "unsanctioned"
         ),
         "delegated_acts_count": len(methodology_analysis.get("delegated_acts") or []),
+        "ontology_entities_count": int(ontology_graph_rag.get("stats", {}).get("draft_entities", 0)),
+        "ontology_relations_count": int(ontology_graph_rag.get("stats", {}).get("draft_relations", 0)),
+        "ontology_held_count": int(ontology_graph_rag.get("stats", {}).get("held_facts", 0)),
+        "graph_rag_paths_count": int(ontology_graph_rag.get("stats", {}).get("graph_paths", 0)),
+        "graph_rag_candidates_added": int(ontology_graph_rag.get("stats", {}).get("graph_candidates_added", 0)),
     }
 
     audit_id = draft_act_id or str(uuid.uuid4())
@@ -842,6 +885,7 @@ async def _run_audit_pipeline(
         "gaps": gaps_dicts,
         "kg_insights": kg_dicts,
         "features": {"kg_insights": kg_enabled},
+        "ontology_graph_rag": ontology_graph_rag,
         "zzs_proposals": zzs_dicts,
         "methodology_analysis": methodology_analysis,
         "user_id": user.id if user else None,
@@ -870,6 +914,29 @@ async def _run_audit_pipeline(
     return report
 
 
+def _ontology_health_summary() -> dict[str, Any]:
+    cli_st = state.ontology_engine.status() if hasattr(state, "ontology_engine") else {"available": False}
+    db_ont: dict[str, Any] = {
+        "total_entities": 0,
+        "total_relations": 0,
+        "total_mentions": 0,
+        "indexed_acts": 0,
+    }
+    if hasattr(state, "store") and hasattr(state.store, "ontology_stats"):
+        try:
+            db_ont = state.store.ontology_stats()
+        except Exception:
+            pass
+    return {
+        "available": bool(cli_st.get("available")),
+        "version": str(cli_st.get("version") or ""),
+        "entities": int(db_ont.get("total_entities", 0)),
+        "relations": int(db_ont.get("total_relations", 0)),
+        "mentions": int(db_ont.get("total_mentions", 0)),
+        "indexed_acts": int(db_ont.get("indexed_acts", 0)),
+    }
+
+
 @app.get("/health", response_model=None)
 async def health() -> dict[str, Any] | JSONResponse:
     _ensure_ready()
@@ -890,10 +957,12 @@ async def health() -> dict[str, Any] | JSONResponse:
                 "error": str(exc),
             },
         )
+    ont_summary = await asyncio.to_thread(_ontology_health_summary)
     return {
         "status": "ok",
         "version": "2.1.0",
         "features": _public_features(),
+        "ontology": ont_summary,
         "backend": state.store.backend_name,
         "ai_mode": state.runtime_config.ai_mode,
         "zero_egress_enforced": state.runtime_config.zero_egress_enforced,
@@ -1271,6 +1340,7 @@ async def audit_draft_docx(
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
     document_type: str = Form("auto"),
+    use_graph_rag: bool = Form(True),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1300,6 +1370,7 @@ async def audit_draft_docx(
             llm_model=llm_model,
             use_two_tier=use_two_tier,
             document_type=document_type,
+            use_graph_rag=use_graph_rag,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_DOCX",
@@ -1349,6 +1420,7 @@ async def audit_draft_pdf(
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
     document_type: str = Form("auto"),
+    use_graph_rag: bool = Form(True),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1393,6 +1465,7 @@ async def audit_draft_pdf(
             llm_model=llm_model,
             use_two_tier=use_two_tier,
             document_type=document_type,
+            use_graph_rag=use_graph_rag,
         )
         state.audit_logger.log(
             action="AUDIT_DRAFT_PDF",
@@ -1445,6 +1518,7 @@ async def audit_draft_text(
         llm_model=req.llm_model,
         use_two_tier=req.use_two_tier,
         document_type=req.document_type,
+        use_graph_rag=req.use_graph_rag,
     )
     state.audit_logger.log(
         action="AUDIT_DRAFT_TEXT",
@@ -1470,6 +1544,7 @@ async def create_audit_job(
     llm_model: Optional[str] = Form(None),
     use_two_tier: Optional[bool] = Form(None),
     document_type: str = Form("auto"),
+    use_graph_rag: bool = Form(True),
     user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
 ) -> dict[str, Any]:
     _ensure_ready()
@@ -1486,6 +1561,7 @@ async def create_audit_job(
         "llm_model": llm_model,
         "use_two_tier": use_two_tier,
         "document_type": document_type,
+        "use_graph_rag": use_graph_rag,
         "draft_title": title or (file.filename if file else "Хуулийн төсөл"),
         "user_id": owner_id,
         "username": user.username,
@@ -2061,6 +2137,132 @@ async def get_admin_metrics(
     return {"telemetry": snap, "store_usage": db_usage}
 
 
+@app.get("/api/v1/ontology/stats")
+async def get_ontology_stats(
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    """Return `ontology-anything` status and 720-law corpus ontology metrics."""
+    _ensure_ready()
+    cli_status = await asyncio.to_thread(state.ontology_engine.status)
+    db_stats: dict[str, Any] = {
+        "total_entities": 0,
+        "total_relations": 0,
+        "total_mentions": 0,
+        "indexed_acts": 0,
+        "by_entity_type": {},
+        "by_relation_type": {},
+    }
+    if hasattr(state.store, "ontology_stats"):
+        try:
+            db_stats = await asyncio.to_thread(state.store.ontology_stats)
+        except Exception:
+            pass
+    return {"cli": cli_status, "corpus": db_stats}
+
+
+@app.post("/api/v1/ontology/extract")
+@limiter.limit("30/minute")
+async def extract_ontology_endpoint(
+    request: Request,
+    file: Optional[UploadFile] = File(None),
+    raw_text: Optional[str] = Form(None),
+    title: Optional[str] = Form(None),
+    output_format: str = Form("property_graph"),
+    use_llm: bool = Form(False),
+    llm_model: Optional[str] = Form(None),
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    """Extract schema-grounded ontology via `ontology-anything` in any supported output format."""
+    _ensure_ready()
+    if file is None and not (raw_text and raw_text.strip()):
+        raise HTTPException(status_code=422, detail="Файл (.docx/.pdf) эсвэл raw_text оруулна уу.")
+    doc_title = (title or "").strip() or "Хуулийн төсөл"
+    text_for_ont = (raw_text or "").strip()
+    if file is not None:
+        raw_bytes = await file.read()
+        fname = file.filename or "draft.docx"
+        try:
+            doc_kind = validate_uploaded_document(raw_bytes, fname)
+        except DocumentValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        if doc_kind == "pdf":
+            pdf_txt = await asyncio.to_thread(extract_pdf_text, raw_bytes)
+            if not pdf_txt.strip():
+                raise HTTPException(status_code=422, detail="PDF файлаас бичвэр уншигдсангүй.")
+            clean_txt, _ = clean_raw_legal_text(pdf_txt)
+            text_for_ont = clean_txt or pdf_txt
+            if not title:
+                doc_title = Path(fname).stem.replace("_", " ")
+        else:
+            cleaned = await asyncio.to_thread(clean_docx_bytes, raw_bytes, fname, False, title, "Хуулийн төсөл")
+            text_for_ont = cleaned.clean_text
+            doc_title = cleaned.title
+
+    try:
+        result = await asyncio.to_thread(
+            state.ontology_engine.export_formatted,
+            text_for_ont,
+            title=doc_title,
+            output_format=output_format,
+            use_llm=use_llm,
+            llm_model=llm_model,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Онтологи боловсруулалтын алдаа: {exc}") from exc
+
+    state.audit_logger.log(
+        action="ONTOLOGY_EXTRACT",
+        resource=doc_title,
+        user=user,
+        ip_address=_get_client_ip(request),
+        details={"output_format": output_format, "use_llm": use_llm},
+    )
+    return result
+
+
+@app.post("/api/v1/ontology/graph-rag/query")
+@limiter.limit("60/minute")
+async def query_ontology_graph_rag(
+    request: Request,
+    req: GraphRagQueryRequest,
+    user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    """Run an interactive multi-hop Ontology + Graph RAG query across the 720-law corpus."""
+    _ensure_ready()
+    res = await asyncio.to_thread(
+        state.graph_rag.query,
+        req.query,
+        state.store,
+        sector=req.sector,
+        hops=req.hops,
+        limit=req.limit,
+    )
+    state.audit_logger.log(
+        action="GRAPH_RAG_QUERY",
+        resource=req.query[:80],
+        user=user,
+        ip_address=_get_client_ip(request),
+        details={"hops": req.hops, "matched": len(res.get("matched_entities") or [])},
+    )
+    return res
+
+
+@app.get("/api/v1/ontology/entity/{entity_id}")
+async def get_ontology_entity(
+    entity_id: str,
+    limit: int = 60,
+    _user: AuthUser = Depends(rbac_guard("admin", "lawyer", "analyst", "reader")),
+) -> dict[str, Any]:
+    """Inspect a canonical ontology entity, its relations, mentions, and connected laws."""
+    _ensure_ready()
+    if not hasattr(state.store, "get_ontology_entity_detail"):
+        raise HTTPException(status_code=404, detail="Онтологийн сан одоогоор боломжгүй байна.")
+    detail = await asyncio.to_thread(state.store.get_ontology_entity_detail, entity_id, limit)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Онтологийн зангилаа олдсонгүй.")
+    return detail
+
+
 @app.get("/api/v1/demo")
 async def demo_audit() -> dict[str, Any]:
     """Built-in demo payload showcasing v2.1 legislative overlap, gaps, and 5D matrix."""
@@ -2426,11 +2628,106 @@ async def demo_audit() -> dict[str, Any]:
             "methodology_matrix_score": demo_methodology["matrix_score_pct"],
             "unsanctioned_prohibitions": 1,
             "delegated_acts_count": 1,
+            "ontology_entities_count": 5,
+            "ontology_relations_count": 4,
+            "ontology_held_count": 0,
+            "graph_rag_paths_count": 2,
+            "graph_rag_candidates_added": 1,
         },
         "findings": findings,
         "gaps": demo_gaps,
         "kg_insights": demo_kg_insights if kg_enabled else [],
         "features": {"kg_insights": kg_enabled},
+        "ontology_graph_rag": {
+            "engine": "ontology-anything",
+            "engine_version": "0.1.0",
+            "strategy": "mn_legal_statutory",
+            "schema_mode": "strict",
+            "used_llm": False,
+            "stats": {
+                "draft_entities": 5,
+                "draft_relations": 4,
+                "verified_facts": 9,
+                "held_facts": 0,
+                "matched_corpus_entities": 3,
+                "graph_paths": 2,
+                "graph_candidates_added": 1,
+                "hybrid_graph_fused": 2,
+            },
+            "draft_entities": [
+                {"canonical_key": "LegalAct:ногоон үйлдвэрлэл", "entity_type": "LegalAct", "name": demo_draft_title, "verified": True, "by": "source", "evidence": demo_draft_title, "provision_codes": ["4.1"]},
+                {"canonical_key": "StateOrgan:байгаль орчин, уур амьсгалын өөрчлөлтийн яам", "entity_type": "StateOrgan", "name": ministry, "verified": True, "by": "source", "evidence": ministry, "provision_codes": ["5.1"]},
+                {"canonical_key": "PermitLicense:тусгай зөвшөөрөл", "entity_type": "PermitLicense", "name": "тусгай зөвшөөрөл", "verified": True, "by": "source", "evidence": "тусгай зөвшөөрөл", "provision_codes": ["5.1", "5.2"]},
+                {"canonical_key": "Competence:тусгай зөвшөөрөл олгох, сунгах, хүчингүй болгох", "entity_type": "Competence", "name": "Тусгай зөвшөөрөл олгох, сунгах, хүчингүй болгох", "verified": True, "by": "source", "evidence": "тусгай зөвшөөрөл олгох", "provision_codes": ["5.1"]},
+                {"canonical_key": "LegalAct:байгаль орчинд нөлөөлөх байдлын үнэлгээний тухай хууль", "entity_type": "LegalAct", "name": eia_law, "verified": True, "by": "source", "evidence": eia_law, "provision_codes": ["4.1"]},
+            ],
+            "draft_relations": [
+                {"relation_type": "ASSIGNS_COMPETENCE", "source_key": "LegalAct:ногоон үйлдвэрлэл", "target_key": "StateOrgan:байгаль орчин, уур амьсгалын өөрчлөлтийн яам", "provision_code": "5.1", "evidence_quote": ministry, "verified": True},
+                {"relation_type": "REQUIRES_PERMIT", "source_key": "LegalAct:ногоон үйлдвэрлэл", "target_key": "PermitLicense:тусгай зөвшөөрөл", "provision_code": "5.2", "evidence_quote": "тусгай зөвшөөрөл хүссэн өргөдөл", "verified": True},
+            ],
+            "held": [],
+            "matched_entities": [
+                {"id": "demo-ent-1", "entity_type": "PermitLicense", "name": "тусгай зөвшөөрөл", "source_act_count": 48, "match_kind": "exact", "match_score": 1.0},
+                {"id": "demo-ent-2", "entity_type": "StateOrgan", "name": ministry, "source_act_count": 32, "match_kind": "exact", "match_score": 1.0},
+            ],
+            "paths": [
+                {
+                    "hop_count": 1,
+                    "path_kind": "PERMIT_OVERLAP",
+                    "score": 0.89,
+                    "draft_provision_code": "5.2",
+                    "shared_entity": "тусгай зөвшөөрөл",
+                    "shared_entity_type": "PermitLicense",
+                    "relation_type": "REQUIRES_PERMIT",
+                    "target_entity": permit_law,
+                    "matched_act_id": "demo-permit-law",
+                    "matched_act_title": permit_law,
+                    "matched_provision_code": "5.3",
+                    "matched_source_url": permit_url,
+                    "draft_quote": "5.2. Эрх бүхий байгууллага тусгай зөвшөөрөл хүссэн өргөдлийг ажлын 5 өдрийн дотор шийдвэрлэнэ.",
+                    "corpus_quote": "5.3. Эрх бүхий байгууллага зөвшөөрөл олгох эсэхийг ажлын 10 өдрийн дотор шийдвэрлэнэ.",
+                    "path_text": f"[Төсөл §5.2] → (тусгай зөвшөөрөл: Зөвшөөрөл) ←(REQUIRES_PERMIT)— [{permit_law} §5.3]",
+                },
+                {
+                    "hop_count": 2,
+                    "path_kind": "MANDATE_COLLISION",
+                    "score": 0.82,
+                    "draft_provision_code": "4.1",
+                    "shared_entity": ministry,
+                    "shared_entity_type": "StateOrgan",
+                    "relation_type": "EXERCISES_COMPETENCE",
+                    "target_entity": "Байгаль орчны үнэлгээ",
+                    "matched_act_id": "demo-eia-law",
+                    "matched_act_title": eia_law,
+                    "matched_provision_code": "7.1",
+                    "matched_source_url": eia_url,
+                    "draft_quote": "4.1. Байгаль орчинд нөлөөлөх байдлын ерөнхий үнэлгээг заавал хийлгэнэ.",
+                    "corpus_quote": "7.1. Байгаль орчинд нөлөөлөх байдлын ерөнхий үнэлгээ хийлгэнэ.",
+                    "path_text": f"[Төсөл §4.1] → ({ministry}) —(EXERCISES_COMPETENCE)→ [{eia_law} §7.1]",
+                },
+            ],
+            "connected_laws": [
+                {"act_id": "demo-permit-law", "title": permit_law, "source_url": permit_url, "sector": "Зөвшөөрөл ба бизнес", "hit_count": 2, "max_score": 0.89, "shared_entities": ["тусгай зөвшөөрөл", ministry]},
+                {"act_id": "demo-eia-law", "title": eia_law, "source_url": eia_url, "sector": "Байгаль орчин", "hit_count": 1, "max_score": 0.82, "shared_entities": [ministry]},
+            ],
+            "subgraph": {
+                "nodes": [
+                    {"id": "draft:root", "label": demo_draft_title, "type": "DraftBill", "column": "draft"},
+                    {"id": "ent:permit", "label": "тусгай зөвшөөрөл", "type": "PermitLicense", "column": "entity", "matched": True},
+                    {"id": "ent:ministry", "label": ministry, "type": "StateOrgan", "column": "entity", "matched": True},
+                    {"id": "law:permit", "label": permit_law, "type": "LegalAct", "column": "law", "source_url": permit_url},
+                    {"id": "law:eia", "label": eia_law, "type": "LegalAct", "column": "law", "source_url": eia_url},
+                ],
+                "edges": [
+                    {"source": "draft:root", "target": "ent:permit", "relation_type": "REQUIRES_PERMIT", "hop": 1},
+                    {"source": "draft:root", "target": "ent:ministry", "relation_type": "ASSIGNS_COMPETENCE", "hop": 1},
+                    {"source": "ent:permit", "target": "law:permit", "relation_type": "REQUIRES_PERMIT", "hop": 1, "source_url": permit_url},
+                    {"source": "ent:ministry", "target": "law:eia", "relation_type": "EXERCISES_COMPETENCE", "hop": 2, "source_url": eia_url},
+                ],
+            },
+            "mermaid": f'graph LR\n  n0["{demo_draft_title}"] -->|"REQUIRES_PERMIT"| n1["тусгай зөвшөөрөл"]\n  n1 -->|"REQUIRES_PERMIT"| n2["{permit_law}"]',
+            "warnings": [],
+        },
         "zzs_proposals": [],
         "methodology_analysis": demo_methodology,
     }

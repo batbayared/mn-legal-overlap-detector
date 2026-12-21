@@ -315,6 +315,10 @@ class CandidateOverlap:
     lexical_similarity: float
     combined_score: float
     term_match: Optional[str] = None
+    retrieval_source: str = "hybrid_vector"
+    graph_score: float = 0.0
+    graph_paths: list[str] = field(default_factory=list)
+    shared_entities: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

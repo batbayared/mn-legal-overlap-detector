@@ -1,0 +1,56 @@
+# Mongolian Legislative Ontology Schema (ХТтХ, ХЗДХС-84, ЗЕХ 40)
+entity_types:
+  - name: LegalAct
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      act_type: {type: string, enum_values: [Хууль, Тогтоол, Дэд акт, Хуулийн төсөл, Олон улсын гэрээ]}
+      sector: {type: string}
+      law_id: {type: string}
+  - name: StateOrgan
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      organ_level: {type: string, enum_values: [хууль_тогтоох, гүйцэтгэх, бие_даасан, орон_нутаг, салбарын_яам, бусад]}
+  - name: LegalTerm
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      definition_excerpt: {type: string}
+  - name: Competence
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      action_verb: {type: string}
+      domain_scope: {type: string}
+  - name: Prohibition
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      provision_code: {type: string}
+  - name: Sanction
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      sanction_kind: {type: string}
+  - name: PermitLicense
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      permit_kind: {type: string, enum_values: [тусгай_зөвшөөрөл, энгийн_зөвшөөрөл, гэрчилгээ, бүртгэл, мэдэгдэл]}
+  - name: DelegatedAct
+    keys: [name]
+    properties:
+      name: {type: string, required: true}
+      act_kind: {type: string, enum_values: [журам, дүрэм, аргачлал, стандарт, заавар, жагсаалт]}
+
+relation_types:
+  - {name: DEFINES_TERM, source: LegalAct, target: LegalTerm}
+  - {name: ASSIGNS_COMPETENCE, source: LegalAct, target: StateOrgan}
+  - {name: EXERCISES_COMPETENCE, source: StateOrgan, target: Competence}
+  - {name: IMPOSES_PROHIBITION, source: LegalAct, target: Prohibition}
+  - {name: SANCTIONS_PROHIBITION, source: Sanction, target: Prohibition}
+  - {name: REQUIRES_PERMIT, source: LegalAct, target: PermitLicense}
+  - {name: ISSUES_PERMIT, source: StateOrgan, target: PermitLicense}
+  - {name: DELEGATES_RULEMAKING, source: StateOrgan, target: DelegatedAct}
+  - {name: CITES_ACT, source: LegalAct, target: LegalAct}

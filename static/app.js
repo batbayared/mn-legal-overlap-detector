@@ -837,6 +837,12 @@
       const mScore = report.methodology_analysis && report.methodology_analysis.matrix_score_pct;
       chipMethod.textContent = mScore != null ? `${mScore}%` : "0%";
     }
+    const chipOntology = document.getElementById("chip-ontology");
+    if (chipOntology) {
+      const ontPaths = report.ontology_graph_rag && Array.isArray(report.ontology_graph_rag.paths) ? report.ontology_graph_rag.paths.length : 0;
+      const ontEnts = report.ontology_graph_rag && Array.isArray(report.ontology_graph_rag.draft_entities) ? report.ontology_graph_rag.draft_entities.length : 0;
+      chipOntology.textContent = String(ontPaths || ontEnts);
+    }
 
     const docTypeBadge =
       report.document_type === "subordinate_act" ? "Дэд акт / ЗХХА" : "Хуулийн төсөл";
@@ -879,6 +885,7 @@
     }
     renderZzsProposals();
     renderMethodology();
+    renderOntologyGraphRag();
   }
 
   function renderFindings() {
@@ -955,6 +962,14 @@
               <div class="reasoning-box">
                 <strong>Зөрчигдөж буй заалт:</strong> ${escapeHtml(f.violated_law_article)}<br />
                 <strong>Хууль зүйн дүгнэлт (ХТтХ 29–30-р зүйл):</strong> ${escapeHtml(f.legal_reasoning)}
+                ${
+                  Array.isArray(f.graph_paths) && f.graph_paths.length
+                    ? `<div style="margin-top:6px; font-size:0.82rem; color:#0f3d2e;">
+                        <strong>🕸️ Graph RAG (${escapeHtml(f.retrieval_source || "graph_rag")}):</strong>
+                        ${f.graph_paths.slice(0, 2).map((p) => `<div style="margin-top:2px;">• ${escapeHtml(p)}</div>`).join("")}
+                      </div>`
+                    : ""
+                }
               </div>
 
               <div class="revision-box">
@@ -1907,6 +1922,88 @@
         copyToClipboard(el ? el.textContent : "", btn, "📋 Хуулах");
       });
     });
+  }
+
+  function renderOntologyGraphRag() {
+    const container = document.getElementById("ontology-container");
+    if (!container) return;
+    const og = currentReport && currentReport.ontology_graph_rag;
+    if (!og || (!Array.isArray(og.draft_entities) && !Array.isArray(og.paths))) {
+      container.innerHTML = `<div class="empty-state">Энэхүү тайланд онтологи & Graph RAG өгөгдөл үүсээгүй байна.</div>`;
+      return;
+    }
+    const st = og.stats || {};
+    const paths = Array.isArray(og.paths) ? og.paths : [];
+    const ents = Array.isArray(og.draft_entities) ? og.draft_entities : [];
+    const laws = Array.isArray(og.connected_laws) ? og.connected_laws : [];
+    const held = Array.isArray(og.held) ? og.held : [];
+
+    container.innerHTML = `
+      <div class="card section-card" style="margin-bottom:14px;">
+        <div class="section-head">
+          <div>
+            <h3>🕸️ Онтологи + Multi-Hop Graph RAG (${escapeHtml(og.engine || "ontology-anything")} ${escapeHtml(og.engine_version || "")})</h3>
+            <p class="section-sub">Стратеги: <strong>${escapeHtml(og.strategy || "mn_legal_statutory")}</strong> • Горим: <strong>${escapeHtml(og.schema_mode || "strict")}</strong></p>
+          </div>
+          <button type="button" class="btn btn-secondary" id="download-mermaid-btn">⬇️ Mermaid (.mmd)</button>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin-top:10px;">
+          <div class="kpi-card"><div class="kpi-label">Зангилаа</div><div class="kpi-value">${escapeHtml(st.draft_entities ?? ents.length)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Холбоос</div><div class="kpi-value">${escapeHtml(st.draft_relations ?? 0)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Graph RAG зам</div><div class="kpi-value">${escapeHtml(st.graph_paths ?? paths.length)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Граф нэмэлт илэрц</div><div class="kpi-value">${escapeHtml(st.graph_candidates_added ?? 0)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Баталгаажсан</div><div class="kpi-value">${escapeHtml(st.verified_facts ?? 0)}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Түр саатуулсан (held)</div><div class="kpi-value">${escapeHtml(st.held_facts ?? held.length)}</div></div>
+        </div>
+      </div>
+      <div class="card section-card" style="margin-bottom:14px;">
+        <h3>🔗 Олон шатлалт Graph RAG холбоосын замууд (${paths.length})</h3>
+        ${
+          paths.length
+            ? paths.slice(0, 25).map((p) => `
+              <div class="verbatim-box" style="margin-top:8px;">
+                <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                  <strong>${escapeHtml(p.hop_count || 1)}-hop • ${escapeHtml(p.path_kind || "")} • ${escapeHtml(p.shared_entity || "")}</strong>
+                  ${p.matched_source_url ? `<a class="source-link" href="${escapeHtml(safeUrl(p.matched_source_url))}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(p.matched_act_title || "legalinfo.mn")}</a>` : ""}
+                </div>
+                <div style="margin-top:4px; font-family:monospace; font-size:0.84rem;">${escapeHtml(p.path_text || "")}</div>
+                ${p.corpus_quote ? `<div style="margin-top:4px; font-size:0.82rem; color:#475569;">Эх заалт (§${escapeHtml(p.matched_provision_code || "")}): «${escapeHtml(p.corpus_quote)}»</div>` : ""}
+              </div>`).join("")
+            : `<div class="empty-state">720 хуулийн сантай давхцах онтологийн зам илрээгүй байна.</div>`
+        }
+      </div>
+      <div class="card section-card">
+        <h3>📚 Төслөөс ялгасан зангилаа (${ents.length}) &amp; Холбогдсон хуулиуд (${laws.length})</h3>
+        <div class="data-table-wrap" style="margin-top:8px;">
+          <table class="data-table matrix-table">
+            <thead><tr><th>Төрөл</th><th>Зангилаа</th><th>Эх баталгаа</th><th>Заалт</th></tr></thead>
+            <tbody>
+              ${ents.slice(0, 35).map((e) => `
+                <tr>
+                  <td><span class="criterion-badge">${escapeHtml(e.entity_type || "")}</span></td>
+                  <td><strong>${escapeHtml(e.name || (e.properties && e.properties.name) || "")}</strong></td>
+                  <td>${escapeHtml(e.evidence || "")}</td>
+                  <td>${escapeHtml((e.provision_codes || []).join(", ") || "—")}</td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    const dlBtn = document.getElementById("download-mermaid-btn");
+    if (dlBtn) {
+      dlBtn.addEventListener("click", () => {
+        const blob = new Blob([og.mermaid || "graph LR"], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "ontology_graph.mmd";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      });
+    }
   }
 
   function renderMethodology() {

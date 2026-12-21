@@ -21,8 +21,10 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from ai.gap_detector import PRELIMINARY_DISCLAIMER_MN, LegalGapDetector, resolve_verified_legalinfo_url  # noqa: E402
+from ai.graph_rag import LegalGraphRAGEngine  # noqa: E402
 from ai.kg_analyzer import KnowledgeGraphAnalyzer, kg_insights_enabled  # noqa: E402
 from ai.methodology_analyzer import detect_document_type  # noqa: E402
+from ai.ontology_engine import OntologyAnythingEngine  # noqa: E402
 from ai.reranker import CandidateReranker  # noqa: E402
 from ai.zzs_generator import ZZSCompanionGenerator  # noqa: E402
 from legalinfo_cleaner import clean_docx_bytes, clean_raw_legal_text  # noqa: E402
@@ -379,6 +381,8 @@ class AuditJobManager:
         gap_detector: Optional[LegalGapDetector] = None,
         kg_analyzer: Optional[KnowledgeGraphAnalyzer] = None,
         zzs_generator: Optional[ZZSCompanionGenerator] = None,
+        ontology_engine: Optional[OntologyAnythingEngine] = None,
+        graph_rag: Optional[LegalGraphRAGEngine] = None,
     ) -> None:
         self.job_store = job_store or InMemoryJobStore()
         self.legal_store = legal_store or self.job_store
@@ -389,6 +393,8 @@ class AuditJobManager:
         self.gap_detector = gap_detector or LegalGapDetector()
         self.kg_analyzer = kg_analyzer or KnowledgeGraphAnalyzer()
         self.zzs_generator = zzs_generator or ZZSCompanionGenerator()
+        self.ontology_engine = ontology_engine or OntologyAnythingEngine()
+        self.graph_rag = graph_rag or LegalGraphRAGEngine(self.ontology_engine)
         self._async_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._threads: dict[str, threading.Thread] = {}
 
@@ -542,6 +548,10 @@ class AuditJobManager:
                 "lexical_similarity": candidate.lexical_similarity,
                 "combined_score": candidate.combined_score,
                 "term_match": candidate.term_match,
+                "retrieval_source": getattr(candidate, "retrieval_source", "hybrid_vector"),
+                "graph_score": float(getattr(candidate, "graph_score", 0.0) or 0.0),
+                "graph_paths": list(getattr(candidate, "graph_paths", []) or []),
+                "shared_entities": list(getattr(candidate, "shared_entities", []) or []),
                 "auditor_model": "heuristic",
                 "audit_engine": "heuristic_fallback",
                 "audit_warning": None,
@@ -591,6 +601,7 @@ class AuditJobManager:
         full_text: str = "",
         resolved_doc_type: Optional[str] = None,
         methodology_analysis: Optional[dict[str, Any]] = None,
+        ontology_graph_rag: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         payload = payload or {}
         findings = [f for f in raw_findings if f.get("overlap_type") != "NO_OVERLAP"]
@@ -710,6 +721,11 @@ class AuditJobManager:
                 if r.get("mapping_status") == "unsanctioned"
             ),
             "delegated_acts_count": len(method_out.get("delegated_acts") or []),
+            "ontology_entities_count": int((ontology_graph_rag or {}).get("stats", {}).get("draft_entities", 0)),
+            "ontology_relations_count": int((ontology_graph_rag or {}).get("stats", {}).get("draft_relations", 0)),
+            "ontology_held_count": int((ontology_graph_rag or {}).get("stats", {}).get("held_facts", 0)),
+            "graph_rag_paths_count": int((ontology_graph_rag or {}).get("stats", {}).get("graph_paths", 0)),
+            "graph_rag_candidates_added": int((ontology_graph_rag or {}).get("stats", {}).get("graph_candidates_added", 0)),
         }
         audit_id = draft_act_id or job_id
         report = {
@@ -731,6 +747,7 @@ class AuditJobManager:
             "gaps": gaps_out,
             "kg_insights": kg_out,
             "features": {"kg_insights": kg_enabled},
+            "ontology_graph_rag": ontology_graph_rag or {},
             "zzs_proposals": zzs_out,
             "methodology_analysis": method_out,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -814,6 +831,33 @@ class AuditJobManager:
                     message=format_progress_message(idx, total),
                 )
 
+            warnings: list[str] = []
+            use_graph_rag = bool(payload.get("use_graph_rag", True))
+            ontology_graph_rag: dict[str, Any] = {}
+            if use_graph_rag:
+                self.job_store.update_job(
+                    job_id,
+                    status="running",
+                    progress=total,
+                    total=total,
+                    message=f"{total}/{total} заалт уншигдлаа. Онтологи (ontology-anything) ба Graph RAG шинжилгээ хийж байна...",
+                )
+                draft_ont = self.ontology_engine.extract_draft_ontology(
+                    parsed,
+                    full_text,
+                    use_llm=bool(payload.get("use_llm", False)),
+                    llm_model=payload.get("llm_model"),
+                )
+                raw_candidates, ontology_graph_rag = self.graph_rag.retrieve_and_fuse(
+                    parsed=parsed,
+                    draft_ontology=draft_ont,
+                    vector_candidates=raw_candidates,
+                    store=self.legal_store,
+                    draft_embeddings=draft_embeddings,
+                    sector=sector,
+                )
+                warnings.extend(list(ontology_graph_rag.get("warnings") or []))
+
             reranker = (
                 CandidateReranker(mode=payload["reranker_mode"])
                 if payload.get("reranker_mode")
@@ -839,7 +883,6 @@ class AuditJobManager:
                     else f"{total}/{total} заалт шалгагдлаа. Тайлан бэлтгэж байна..."
                 ),
             )
-            warnings: list[str] = []
             if use_llm:
 
                 async def _run_all_llm_sync() -> tuple[
@@ -941,6 +984,7 @@ class AuditJobManager:
                 auditor=active_auditor,
                 full_text=full_text,
                 resolved_doc_type=resolved_doc_type,
+                ontology_graph_rag=ontology_graph_rag,
             )
             self.job_store.update_job(
                 job_id,
@@ -1027,6 +1071,36 @@ class AuditJobManager:
                 )
                 await asyncio.sleep(step_delay_s)
 
+            warnings: list[str] = []
+            use_graph_rag = bool(payload.get("use_graph_rag", True))
+            ontology_graph_rag: dict[str, Any] = {}
+            if use_graph_rag:
+                await asyncio.to_thread(
+                    self.job_store.update_job,
+                    job_id,
+                    status="running",
+                    progress=total,
+                    total=total,
+                    message=f"{total}/{total} заалт уншигдлаа. Онтологи (ontology-anything) ба Graph RAG шинжилгээ хийж байна...",
+                )
+                draft_ont = await asyncio.to_thread(
+                    self.ontology_engine.extract_draft_ontology,
+                    parsed,
+                    full_text,
+                    use_llm=bool(payload.get("use_llm", False)),
+                    llm_model=payload.get("llm_model"),
+                )
+                raw_candidates, ontology_graph_rag = await asyncio.to_thread(
+                    self.graph_rag.retrieve_and_fuse,
+                    parsed,
+                    draft_ont,
+                    raw_candidates,
+                    self.legal_store,
+                    draft_embeddings,
+                    sector=sector,
+                )
+                warnings.extend(list(ontology_graph_rag.get("warnings") or []))
+
             reranker = (
                 CandidateReranker(mode=payload["reranker_mode"])
                 if payload.get("reranker_mode")
@@ -1074,7 +1148,6 @@ class AuditJobManager:
                     for cand in filtered_candidates
                 ]
 
-            warnings: list[str] = []
             if use_llm:
                 gaps_out, gap_warns = await self.gap_detector.analyze_with_llm(
                     parsed,
@@ -1145,6 +1218,8 @@ class AuditJobManager:
                 active_auditor,
                 full_text,
                 resolved_doc_type,
+                None,
+                ontology_graph_rag,
             )
             await asyncio.to_thread(
                 self.job_store.update_job,

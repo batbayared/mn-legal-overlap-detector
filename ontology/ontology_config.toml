@@ -1,0 +1,42 @@
+[server]
+http_addr = "127.0.0.1:8090"
+grpc_addr = "127.0.0.1:50059"
+
+[limits]
+sync_max_bytes = 20971520
+async_max_bytes = 536870912
+max_concurrent_requests = 8
+max_concurrent_ai_calls = 4
+max_concurrent_jobs = 4
+job_ttl_secs = 1800
+
+[cache]
+max_entries = 2048
+
+[preprocessing]
+text_chunk_chars = 3500
+text_overlap_ratio = 0.10
+
+[provider]
+default_provider = "openrouter"
+
+[provider.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+text_model = "google/gemini-2.5-flash-lite"
+vision_model = "google/gemini-2.5-flash-lite"
+audio_model = "google/gemini-2.5-flash-lite"
+fallback_models = ["openai/gpt-4o-mini"]
+decisions_enabled = false
+timeout_secs = 45
+max_retries = 2
+base_backoff_ms = 250
+
+[pipeline]
+default_strategy = "mn_legal_statutory"
+
+[[strategies]]
+name = "mn_legal_statutory"
+command = ["python3", "mn_legal_plugin.py"]
+timeout_secs = 120
+description = "Deterministic Mongolian legislative ontology extractor (0 MNT)"

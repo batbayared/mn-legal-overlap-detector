@@ -733,6 +733,17 @@ class LegislativeOverlapAuditor:
             if document_type == "subordinate_act"
             else "ХУУЛИЙН ТӨСӨЛ (УИХ)"
         )
+        graph_paths = list(getattr(candidate, "graph_paths", []) or [])
+        shared_entities = list(getattr(candidate, "shared_entities", []) or [])
+        graph_section = ""
+        if graph_paths or shared_entities:
+            paths_txt = "\n".join(f"  - {p}" for p in graph_paths[:3]) or "  - Холбоос илэрсэн"
+            graph_section = (
+                f"\n### ОНТОЛОГИ & GRAPH RAG ХОЛБООСЫН ЗАМ\n"
+                f"- Дундын зангилаа: {', '.join(shared_entities[:6]) or 'Байхгүй'}\n"
+                f"{paths_txt}\n"
+            )
+
         user_prompt = (
             f"### ШАЛГАЖ БУЙ БАРИМТЫН ТӨРӨЛ: {doc_label}\n"
             f"### ТӨСЛИЙН/АКТЫН ЗААЛТ ({candidate.draft_provision_code})\n"
@@ -743,7 +754,8 @@ class LegislativeOverlapAuditor:
             f"Агуулга: {candidate.matched_contextual_text}\n\n"
             f"### ХОЛБООСЫН ТӨЛӨВ\n"
             f"- Утгын ойролцоо байдал: {sim_tier}\n"
-            f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n\n"
+            f"- Ижил нэр томьёо: {candidate.term_match or 'Байхгүй'}\n"
+            f"{graph_section}\n"
             "Дээрх хоёр заалтыг ХТтХ 29–30, эрэмблэлийн зарчим (3.1.4), болон дэд актын журмаар шинжилж JSON хариу өг."
         )
 
@@ -853,6 +865,10 @@ class LegislativeOverlapAuditor:
             "lexical_similarity": candidate.lexical_similarity,
             "combined_score": candidate.combined_score,
             "term_match": candidate.term_match,
+            "retrieval_source": getattr(candidate, "retrieval_source", "hybrid_vector"),
+            "graph_score": float(getattr(candidate, "graph_score", 0.0) or 0.0),
+            "graph_paths": list(getattr(candidate, "graph_paths", []) or []),
+            "shared_entities": list(getattr(candidate, "shared_entities", []) or []),
             "auditor_model": used_model,
             "audit_engine": engine_used,
             "audit_warning": warning_msg,
