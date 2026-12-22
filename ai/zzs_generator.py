@@ -21,6 +21,24 @@ logger = logging.getLogger(__name__)
 _ANY_LAW_MENTION_RE = re.compile(
     r"([А-ЯӨҮЁ][А-ЯӨҮЁа-яөүё,\-\s]{3,80}\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?)"
 )
+_LAW_SUFFIX_RE = re.compile(r"\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?$")
+
+
+def _law_mention_in_context(mentioned: str, allowed_context: str) -> bool:
+    """True if the cited law (or its tail starting at a capitalised word) appears in the context.
+
+    _ANY_LAW_MENTION_RE also captures sentence words before the law name
+    («Энэ харилцааг Зөрчлийн тухай хууль»), so try every capitalised start.
+    """
+    words = _LAW_SUFFIX_RE.sub("", mentioned.strip()).split()
+    for i, w in enumerate(words):
+        if w[:1].isupper():
+            stem = " ".join(words[i:]).lower()
+            if stem and stem in allowed_context:
+                return True
+    return not words
+
+
 _STANDARD_BASIS_LAWS = (
     "хууль тогтоомжийн тухай хууль",
     "монгол улсын үндсэн хууль",
@@ -848,15 +866,11 @@ class ZZSCompanionGenerator:
                 if redraft:
                     hallucinated = False
                     for mentioned in _ANY_LAW_MENTION_RE.findall(redraft):
-                        m_stem = re.sub(
-                            r"\s+тухай\s+хуул(?:ь|ийн|ийг|иар|ид|д|иас)?$",
-                            "",
-                            mentioned.lower(),
-                        ).strip()
-                        if m_stem and m_stem not in allowed_context:
+                        if not _law_mention_in_context(mentioned, allowed_context):
                             hallucinated = True
                             warn = (
-                                f"ЗЗС #{idx + 1} саналд эх баримтад байхгүй хууль дурдсан тул "
+                                f"ЗЗС #{idx + 1} саналд эх баримтад байхгүй хууль "
+                                f"(«{mentioned.strip()}») дурдсан тул "
                                 "дүрэмд суурилсан томьёоллыг хадгаллаа."
                             )
                             logger.warning(warn)
